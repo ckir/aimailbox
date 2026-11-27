@@ -164,6 +164,8 @@ saved on this machine as L7 (pending: needs the human). This client version cann
 not sent: the directory this draft was written in (<showPath(origin workspace directory)>) no longer exists, so no policy can be established for it; the human must confirm.
 saved on this machine as L7 (pending: needs the human). This client version cannot publish or ask; the note waits on this machine.
 ```
+
+```
 not sent: this repository has a veto file (.aimailbox-veto), which switches off sending.
 saved on this machine as L7 (local only: veto); it is shown only for lookups made from this repository.
 
@@ -440,4 +442,6 @@ Adversarial panel, round 1 (the driver's solo pass, then the agy peer, 2026-11-2
 - `REJECTED` (round 6): that the plan names a field `replyTo`. The plan contains no such word (a search of the file for `replyTo` finds nothing); the field of a reply is `parentNoteNumber` in `src/core/note.ts` and the plan only says that `reply` is not a kind 2b drafts.
 
 End of plan 2b, the client's state and flows over local notes.
+
+```
 ```
