@@ -1,0 +1,199 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { realFs, realGit } from "./seam-real.ts";
+
+let root = "";
+beforeAll(() => {
+	root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aimb-real-")));
+});
+afterAll(() => {
+	fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe("realFs.writeTextAtomic", () => {
+	test("writes the text with the given mode and leaves no temporary file", async () => {
+		const dir = path.join(root, "write");
+		fs.mkdirSync(dir);
+		const file = path.join(dir, "policy.json");
+		await realFs.writeTextAtomic(file, "first\n", 0o600);
+		await realFs.writeTextAtomic(file, "second\n", 0o600);
+		expect<unknown>(fs.readFileSync(file, "utf8")).toBe("second\n");
+		expect<unknown>(fs.statSync(file).mode & 0o777).toBe(0o600);
+		expect<unknown>(fs.readdirSync(dir)).toEqual(["policy.json"]);
+	});
+
+	test("the mode is exact whatever the umask", async () => {
+		const file = path.join(root, "mode-644.txt");
+		await realFs.writeTextAtomic(file, "x", 0o644);
+		expect<unknown>(fs.statSync(file).mode & 0o777).toBe(0o644);
+	});
+
+	test("a failed rename throws and leaves no temporary file", async () => {
+		const dir = path.join(root, "write-fail");
+		fs.mkdirSync(path.join(dir, "target"), { recursive: true });
+		let failed = false;
+		try {
+			await realFs.writeTextAtomic(path.join(dir, "target"), "x", 0o600);
+		} catch {
+			failed = true;
+		}
+		expect<unknown>(failed).toBe(true);
+		expect<unknown>(fs.readdirSync(dir)).toEqual(["target"]);
+	});
+});
+
+describe("realFs.mkdirp", () => {
+	test("creates every missing directory with the given mode", async () => {
+		const dir = path.join(root, "m", "n");
+		await realFs.mkdirp(dir, 0o700);
+		expect<unknown>(fs.statSync(dir).mode & 0o777).toBe(0o700);
+		await realFs.mkdirp(dir, 0o700); // already there: no error
+	});
+});
+
+describe("realFs.readText", () => {
+	test("returns undefined for a missing file", async () => {
+		expect<unknown>(
+			await realFs.readText(path.join(root, "absent.txt"), 100),
+		).toBeUndefined();
+	});
+
+	test("returns the text, and too-long only when the file is over maxBytes", async () => {
+		const file = path.join(root, "five.txt");
+		fs.writeFileSync(file, "12345");
+		expect<unknown>(await realFs.readText(file, 5)).toBe("12345");
+		expect<unknown>(await realFs.readText(file, 4)).toBe("too-long");
+	});
+
+	test("an empty file is the empty text", async () => {
+		const file = path.join(root, "empty.txt");
+		fs.writeFileSync(file, "");
+		expect<unknown>(await realFs.readText(file, 0)).toBe("");
+	});
+});
+
+describe("realFs.realPath and exists", () => {
+	test("realPath is undefined for a missing path and the target through a link", async () => {
+		const target = path.join(root, "rp-target");
+		fs.mkdirSync(target);
+		fs.symlinkSync(target, path.join(root, "rp-link"));
+		expect<unknown>(await realFs.realPath(path.join(root, "rp-link"))).toBe(
+			target,
+		);
+		expect<unknown>(
+			await realFs.realPath(path.join(root, "rp-none")),
+		).toBeUndefined();
+		expect<unknown>(await realFs.exists(target)).toBe(true);
+		expect<unknown>(await realFs.exists(path.join(root, "rp-none"))).toBe(
+			false,
+		);
+	});
+});
+
+function fakeGit(name: string, script: string): string {
+	const dir = path.join(root, name);
+	fs.mkdirSync(dir);
+	const file = path.join(dir, "git");
+	fs.writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+	return dir;
+}
+
+describe("realGit", () => {
+	test("returns stdout of a successful command", async () => {
+		const bin = fakeGit("git-ok", "echo hello");
+		const git = realGit({ env: { PATH: bin } });
+		expect<unknown>(await git(["status"], root)).toEqual({
+			ok: true,
+			stdout: "hello\n",
+		});
+	});
+
+	test("a non-zero exit is { ok: false, stdout: empty }", async () => {
+		const bin = fakeGit("git-fail", "echo partial; exit 3");
+		const git = realGit({ env: { PATH: bin } });
+		expect<unknown>(await git(["status"], root)).toEqual({
+			ok: false,
+			stdout: "",
+		});
+	});
+
+	test("a missing git or a missing directory is { ok: false, stdout: empty }", async () => {
+		const none = realGit({ env: { PATH: path.join(root, "no-such-bin") } });
+		expect<unknown>(await none(["status"], root)).toEqual({
+			ok: false,
+			stdout: "",
+		});
+		const bin = fakeGit("git-nodir", "echo hi");
+		const git = realGit({ env: { PATH: bin } });
+		expect<unknown>(
+			await git(["status"], path.join(root, "no-such-dir")),
+		).toEqual({
+			ok: false,
+			stdout: "",
+		});
+	});
+
+	test("a command over the time limit is { ok: false, stdout: empty } and is stopped", async () => {
+		const bin = fakeGit("git-slow", "echo started; exec sleep 5");
+		const git = realGit({
+			env: { PATH: `${bin}:/usr/bin:/bin` },
+			timeoutMs: 200,
+		});
+		const began = performance.now();
+		expect<unknown>(await git(["status"], root)).toEqual({
+			ok: false,
+			stdout: "",
+		});
+		expect<unknown>(performance.now() - began < 3000).toBe(true);
+	});
+
+	test("output over the stdout cap is { ok: false, stdout: empty }", async () => {
+		const bin = fakeGit("git-big", "head -c 9000000 /dev/zero | tr '\\0' a");
+		const git = realGit({ env: { PATH: `${bin}:/usr/bin:/bin` } });
+		expect<unknown>(await git(["log"], root)).toEqual({
+			ok: false,
+			stdout: "",
+		});
+	});
+
+	test("the child's environment holds only PATH, HOME, LC_ALL=C and GIT_OPTIONAL_LOCKS=0", async () => {
+		const bin = fakeGit("git-env", "/usr/bin/env");
+		const git = realGit({
+			env: {
+				PATH: bin,
+				HOME: "/home/someone",
+				LC_ALL: "de_DE.UTF-8",
+				GIT_DIR: "/elsewhere",
+				GIT_OPTIONAL_LOCKS: "1",
+				AWS_SECRET_ACCESS_KEY: "not-for-git",
+				EMPTY: undefined,
+			},
+		});
+		const result = await git(["status"], root);
+		expect<unknown>(result.ok).toBe(true);
+		// the shell that runs the fake git adds a few variables of its own
+		const shellOwn = new Set(["PWD", "OLDPWD", "SHLVL", "_"]);
+		const seen = result.stdout
+			.split("\n")
+			.filter((line) => line !== "")
+			.sort()
+			.filter((line) => !shellOwn.has(line.slice(0, line.indexOf("="))));
+		expect<unknown>(seen).toEqual([
+			"GIT_OPTIONAL_LOCKS=0",
+			"HOME=/home/someone",
+			"LC_ALL=C",
+			`PATH=${bin}`,
+		]);
+	});
+
+	test("a missing HOME is left out, not set empty", async () => {
+		const bin = fakeGit("git-nohome", "/usr/bin/env");
+		const git = realGit({ env: { PATH: bin } });
+		const result = await git(["status"], root);
+		expect<unknown>(
+			result.stdout.split("\n").some((line) => line.startsWith("HOME=")),
+		).toBe(false);
+	});
+});

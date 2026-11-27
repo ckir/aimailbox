@@ -1,0 +1,217 @@
+// The real Seam: the only file besides main.ts that touches the world (the environment,
+// the clock, random bytes, the file system, the operating system, child processes).
+
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { LIMITS } from "../core/limits.ts";
+import type { Seam } from "./seam.ts";
+
+const fsp = fs.promises;
+
+const errorCode = (error: unknown): string | undefined =>
+	typeof error === "object" && error !== null && "code" in error
+		? String(error.code)
+		: undefined;
+
+/** The error codes that mean "there is no such file or directory here". */
+const isMissing = (error: unknown): boolean => {
+	const code = errorCode(error);
+	return code === "ENOENT" || code === "ENOTDIR";
+};
+
+/** Reads a byte stream; `"too-long"` (and the rest of the stream dropped) once it passes `cap`. */
+async function readCapped(
+	stream: ReadableStream<Uint8Array>,
+	cap: number,
+): Promise<Uint8Array | "too-long"> {
+	const reader = stream.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.byteLength;
+			if (total > cap) {
+				await reader.cancel().catch(() => undefined);
+				return "too-long";
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	const out = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return out;
+}
+
+const decode = (bytes: Uint8Array): string =>
+	new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+
+export const realFs: Seam["fs"] = {
+	async readText(file, maxBytes) {
+		let handle: fs.promises.FileHandle;
+		try {
+			handle = await fsp.open(file, "r");
+		} catch (error) {
+			if (isMissing(error)) return undefined;
+			throw error;
+		}
+		try {
+			const info = await handle.stat();
+			if (!info.isFile()) throw new Error("not a regular file");
+			if (info.size > maxBytes) return "too-long";
+			const buffer = Buffer.alloc(Math.min(info.size, maxBytes) + 1);
+			const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+			if (bytesRead > maxBytes) return "too-long";
+			return decode(buffer.subarray(0, bytesRead));
+		} finally {
+			await handle.close();
+		}
+	},
+
+	async writeTextAtomic(file, text, mode) {
+		const temporary = path.join(
+			path.dirname(file),
+			`.${path.basename(file)}.${randomBytes(6).toString("hex")}.tmp`,
+		);
+		try {
+			const handle = await fsp.open(temporary, "wx", mode);
+			try {
+				await handle.writeFile(text, "utf8");
+				await handle.chmod(mode); // the umask must not change the mode that was asked for
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			await fsp.rename(temporary, file);
+		} catch (error) {
+			await fsp.rm(temporary, { force: true }).catch(() => undefined);
+			throw error;
+		}
+	},
+
+	async mkdirp(directory, mode) {
+		await fsp.mkdir(directory, { recursive: true, mode });
+	},
+
+	async realPath(file) {
+		try {
+			return fs.realpathSync.native(file);
+		} catch (error) {
+			if (isMissing(error) || errorCode(error) === "ELOOP") return undefined;
+			throw error;
+		}
+	},
+
+	async exists(file) {
+		try {
+			await fsp.stat(file);
+			return true;
+		} catch (error) {
+			if (isMissing(error)) return false;
+			throw error;
+		}
+	},
+};
+
+export type RealGitOptions = {
+	/** Where PATH and HOME come from; the process environment when omitted. */
+	env?: Readonly<Record<string, string | undefined>>;
+	timeoutMs?: number;
+};
+
+/** `git` as a child process: five-variable environment, a time limit, a cap on stdout. */
+export function realGit(options: RealGitOptions = {}): Seam["git"] {
+	const source = options.env ?? process.env;
+	const timeoutMs = options.timeoutMs ?? LIMITS.gitCommandMs;
+	const childEnv: Record<string, string> = {
+		LC_ALL: "C",
+		GIT_OPTIONAL_LOCKS: "0",
+	};
+	if (source.PATH !== undefined) childEnv.PATH = source.PATH;
+	if (source.HOME !== undefined) childEnv.HOME = source.HOME;
+	const failed = { ok: false, stdout: "" };
+
+	return async (args, cwd) => {
+		let child: Bun.Subprocess<"ignore", "pipe", "ignore">;
+		try {
+			child = Bun.spawn(["git", ...args], {
+				cwd,
+				env: childEnv,
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "ignore",
+			});
+		} catch {
+			return failed; // git is not installed, or the directory is gone
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<"timeout">((resolve) => {
+			timer = setTimeout(() => resolve("timeout"), timeoutMs);
+		});
+		const work = (async () => {
+			const out = await readCapped(child.stdout, LIMITS.lockFileBytes);
+			if (out === "too-long") {
+				child.kill("SIGKILL");
+				return failed;
+			}
+			const code = await child.exited;
+			return code === 0 ? { ok: true, stdout: decode(out) } : failed;
+		})();
+		try {
+			const result = await Promise.race([work, timeout]);
+			if (result === "timeout") {
+				child.kill("SIGKILL");
+				work.catch(() => undefined);
+				return failed;
+			}
+			return result;
+		} catch {
+			child.kill("SIGKILL");
+			return failed;
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+}
+
+/** The Seam over this process. */
+export function realSeam(): Seam {
+	return {
+		env: process.env,
+		now: () => Date.now(),
+		randomHex: (bytes) => randomBytes(bytes).toString("hex"),
+		cwd: () => process.cwd(),
+		isInteractive: () =>
+			Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY),
+		async readStdin(maxBytes) {
+			const bytes = await readCapped(Bun.stdin.stream(), maxBytes);
+			return bytes === "too-long" ? "too-long" : { text: decode(bytes) };
+		},
+		fs: realFs,
+		os: {
+			homeDir: () => os.homedir(),
+			hostName: () => os.hostname(),
+			userName: () => {
+				try {
+					return os.userInfo().username;
+				} catch {
+					return process.env.USER ?? "";
+				}
+			},
+			addresses: () =>
+				Object.values(os.networkInterfaces()).flatMap((list) =>
+					(list ?? []).map((entry) => entry.address),
+				),
+		},
+		git: realGit(),
+	};
+}

@@ -33,4 +33,9 @@ export const LIMITS = {
 	envelopeBytes: 16384, // [PROPOSED, UNMEASURED] hard cap (7.3) on the text inside one untrusted block
 	lockFileBytes: 8388608, // [PROPOSED, UNMEASURED] largest lock or module file text the installed-version detection reads (12.4 rule 4); a larger file is not understood
 	summaryLineBytes: 1024, // [PROPOSED, UNMEASURED] strict cap (12.3) on one rendered summary line; covers the worst validated prefix plus a 120-code-point summary of 4-byte characters
+	gitCommandMs: 5000, // [PROPOSED, UNMEASURED] time one git command may take before it counts as failed
+	draftKeepMs: 86400000, // [PROPOSED, UNMEASURED] how long a fixed draft waits for its send (24 hours)
+	draftInputBytes: 16384, // [PROPOSED, UNMEASURED] largest draft JSON the client reads from standard input or a file
+	policyFileBytes: 65536, // [PROPOSED, UNMEASURED] largest policy file the client reads; a larger file is refused
+	storeBusyMs: 5000, // [PROPOSED, UNMEASURED] how long a store call waits for a lock held by another process
 } as const;
