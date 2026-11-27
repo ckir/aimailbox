@@ -163,6 +163,19 @@ describe("resolvePath", () => {
 		expect<unknown>(await resolvePath(inside, ".")).toBe(target);
 	});
 
+	test("a dot-dot after a symbolic link is followed on the real path, not removed lexically", async () => {
+		const real = path.join(root, "dd-real");
+		fs.mkdirSync(path.join(real, "sub"), { recursive: true });
+		fs.symlinkSync(path.join(real, "sub"), path.join(root, "dd-link"));
+		const s = testSeam(root);
+		expect<unknown>(await resolvePath(s, `${root}/dd-link/..`)).toBe(real);
+		expect<unknown>(await resolvePath(s, `${root}/dd-link/../sub`)).toBe(
+			path.join(real, "sub"),
+		);
+		const relative = testSeam(root, { cwd: root });
+		expect<unknown>(await resolvePath(relative, "dd-link/..")).toBe(real);
+	});
+
 	const caseInsensitive = ((): boolean => {
 		const probe = fs.mkdtempSync(path.join(root || os.tmpdir(), "aimb-case-"));
 		try {
@@ -210,6 +223,18 @@ describe("showPath", () => {
 		expect<unknown>(showPath(`/t/${String.fromCodePoint(0x1f600)}`)).toBe(
 			`"/t/${esc("1f600")}"`,
 		);
+	});
+
+	test("in the quoted form a backslash and a double quote are escaped too", () => {
+		const text = `${BS}u{a}`; // the characters backslash, u, brace, a, brace
+		const shown = showPath(`/t/${String.fromCodePoint(0xe9)}${BS}"${text}`);
+		expect<unknown>(shown).toBe(
+			`"/t/${esc("e9")}${esc("5c")}${esc("22")}${esc("5c")}u{a}"`,
+		);
+	});
+
+	test("an all-printable path with a backslash or a quote stays unquoted and unchanged", () => {
+		expect<unknown>(showPath(`/t/a${BS}b"c`)).toBe(`/t/a${BS}b"c`);
 	});
 
 	test("escapes DEL and the NUL character", () => {

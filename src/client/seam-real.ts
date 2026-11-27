@@ -59,7 +59,11 @@ export const realFs: Seam["fs"] = {
 	async readText(file, maxBytes) {
 		let handle: fs.promises.FileHandle;
 		try {
-			handle = await fsp.open(file, "r");
+			// O_NONBLOCK: opening a FIFO must not wait for a writer; it is refused below
+			handle = await fsp.open(
+				file,
+				fs.constants.O_RDONLY | fs.constants.O_NONBLOCK,
+			);
 		} catch (error) {
 			if (isMissing(error)) return undefined;
 			throw error;

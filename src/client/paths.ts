@@ -76,9 +76,9 @@ function normalise(absolute: string): string {
  */
 export async function resolvePath(seam: Seam, path: string): Promise<string> {
 	const absolute = isAbsolute(path) ? path : `${seam.cwd()}/${path}`;
-	const normal = normalise(absolute);
-	const real = await seam.fs.realPath(normal);
-	return real ?? normal;
+	// the real path comes first: a `..` after a symbolic link means the link target's parent
+	const real = await seam.fs.realPath(absolute);
+	return real ?? normalise(absolute);
 }
 
 const isPrintableAscii = (codePoint: number): boolean =>
@@ -90,9 +90,10 @@ export function showPath(path: string): string {
 	if (codePoints.every(isPrintableAscii)) return path;
 	let out = '"';
 	for (const codePoint of codePoints) {
-		out += isPrintableAscii(codePoint)
-			? String.fromCodePoint(codePoint)
-			: `\\u{${codePoint.toString(16)}}`;
+		out +=
+			isPrintableAscii(codePoint) && codePoint !== 0x5c && codePoint !== 0x22
+				? String.fromCodePoint(codePoint)
+				: `\\u{${codePoint.toString(16)}}`;
 	}
 	return `${out}"`;
 }

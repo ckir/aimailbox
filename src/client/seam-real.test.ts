@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -66,6 +67,43 @@ describe("realFs.readText", () => {
 		expect<unknown>(await realFs.readText(file, 5)).toBe("12345");
 		expect<unknown>(await realFs.readText(file, 4)).toBe("too-long");
 	});
+
+	test("a directory is refused as not a regular file", async () => {
+		const dir = path.join(root, "a-directory");
+		fs.mkdirSync(dir);
+		await expect(realFs.readText(dir, 100)).rejects.toThrow(
+			"not a regular file",
+		);
+	});
+
+	const mkfifo = spawnSync("mkfifo", [
+		path.join(os.tmpdir(), `aimb-probe-${process.pid}`),
+	]);
+	fs.rmSync(path.join(os.tmpdir(), `aimb-probe-${process.pid}`), {
+		force: true,
+	});
+	if (mkfifo.status !== 0)
+		console.log("SKIPPED: the FIFO test, because mkfifo is not available");
+	(mkfifo.status === 0 ? test : test.skip)(
+		"a FIFO is refused as not a regular file and does not block",
+		async () => {
+			const fifo = path.join(root, "a-fifo");
+			expect<unknown>(spawnSync("mkfifo", [fifo]).status).toBe(0);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const outcome = await Promise.race([
+				realFs.readText(fifo, 100).then(
+					() => "returned",
+					(error: unknown) =>
+						error instanceof Error ? error.message : "other",
+				),
+				new Promise<string>((resolve) => {
+					timer = setTimeout(() => resolve("blocked"), 3000);
+				}),
+			]);
+			clearTimeout(timer);
+			expect<unknown>(outcome).toBe("not a regular file");
+		},
+	);
 
 	test("an empty file is the empty text", async () => {
 		const file = path.join(root, "empty.txt");
