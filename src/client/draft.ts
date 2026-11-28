@@ -262,8 +262,8 @@ async function draft(
 			createdAt: seam.now(),
 		});
 		const head = [
-			...removedLine(stripped),
 			`draft ok: ${id}`,
+			...removedLine(stripped),
 			`box: ${box}  kind: ${kind}`,
 			PUBLIC_DOMAIN,
 			"exact bytes (send stores exactly these):",
@@ -293,8 +293,8 @@ async function draft(
 			formatVersion: 1,
 		});
 		const lines = [
-			...removedLine(stripped),
 			`held back: this draft names local context that cannot be redacted (${kinds.join(", ")}).`,
+			...removedLine(stripped),
 			`saved on this machine only, as L${saved.localId} (${statusLabel("local-only", "context")}). It is shown only for lookups made from this workspace and can never be published as it is.`,
 			"to share the idea, draft it again without that text.",
 		];

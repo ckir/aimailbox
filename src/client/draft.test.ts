@@ -473,8 +473,11 @@ describe("forbidden characters", () => {
 		const bytes = fixedBytes(contentOf(cleaned));
 		const id = draftId(BOX, bytes, work, work);
 		expect<unknown>(result.exit).toBe(0);
+		const [header, ...rest] = cleanText(id, bytes).split("\n");
 		expect<unknown>(result.text).toBe(
-			`removed forbidden characters from: summary\n${cleanText(id, bytes)}`,
+			[header, "removed forbidden characters from: summary", ...rest].join(
+				"\n",
+			),
 		);
 		expect<unknown>(env.store.getDraft(id, TEST_NOW)?.bytes).toBe(bytes);
 		expect<unknown>(result.text).not.toContain(zwsp);
@@ -489,12 +492,45 @@ describe("forbidden characters", () => {
 			workaround: "none",
 		};
 		const result = await run(env, input);
-		expect<unknown>(result.text.split("\n")[0]).toBe(
+		expect<unknown>(result.text.split("\n")[0]).toStartWith("draft ok: ");
+		expect<unknown>(result.text.split("\n")[1]).toBe(
 			"removed forbidden characters from: summary, whatWasDone, whatHappened",
 		);
 		expect<unknown>(TEXT_FIELD_ORDER.indexOf("summary")).toBeLessThan(
 			TEXT_FIELD_ORDER.indexOf("whatWasDone"),
 		);
+	});
+
+	test("the line comes directly after the first line, never before it (R11)", async () => {
+		const env = await setup();
+		const result = await run(env, {
+			...PROBLEM,
+			summary: `rtk${zwsp} cuts output`,
+		});
+		const lines = result.text.split("\n");
+		expect<unknown>(
+			lines.indexOf("removed forbidden characters from: summary"),
+		).toBe(1);
+		expect<unknown>(lines[0]).toStartWith("draft ok: ");
+	});
+
+	test("a field whose only change is CRLF turned into LF is mentioned, and the saved bytes hold LF (7.1)", async () => {
+		const env = await setup();
+		const result = await run(env, {
+			...PROBLEM,
+			whatHappened: "line one\r\nline two\r\n",
+		});
+		const bytes = fixedBytes(
+			contentOf({ ...PROBLEM, whatHappened: "line one\nline two\n" }),
+		);
+		const id = draftId(BOX, bytes, work, work);
+		expect<unknown>(result.exit).toBe(0);
+		expect<unknown>(result.text.split("\n")[1]).toBe(
+			"removed forbidden characters from: whatHappened",
+		);
+		const saved = env.store.getDraft(id, TEST_NOW)?.bytes;
+		expect<unknown>(saved).toBe(bytes);
+		expect<unknown>(saved?.includes("\\r")).toBe(false);
 	});
 
 	test("a clean draft has no such line", async () => {
@@ -667,6 +703,43 @@ describe("the box's own notes", () => {
 			note({
 				status: "local-only",
 				reason: "veto",
+				workspaceDir: "/elsewhere",
+				remotes: ["github.com/acme/internal-tool"],
+			}),
+		);
+		const result = await run(env, PROBLEM);
+		expect<unknown>(result.text).toContain(
+			"this machine's notes in this box:\n  (none)\n",
+		);
+	});
+
+	test("a veto note from this workspace is listed with no shared remote", async () => {
+		const env = await setup();
+		env.store.putNote(
+			note({
+				status: "local-only",
+				reason: "veto",
+				workspaceDir: work,
+				remotes: ["github.com/acme/elsewhere"],
+			}),
+		);
+		const result = await run(env, PROBLEM);
+		expect<unknown>(result.text).toContain(
+			"  L1 question | local only: veto | does it pad with zeros\n",
+		);
+	});
+
+	test("a context note from another workspace stays hidden even when a remote is shared", async () => {
+		const env = await setup({
+			git: scriptedGit({
+				"rev-parse": `${work}\n`,
+				config: "remote.origin.url git@github.com:acme/internal-tool.git\n",
+			}),
+		});
+		env.store.putNote(
+			note({
+				status: "local-only",
+				reason: "context",
 				workspaceDir: "/elsewhere",
 				remotes: ["github.com/acme/internal-tool"],
 			}),
@@ -977,7 +1050,11 @@ describe("local context that cannot be redacted", () => {
 			summary: `rtk${zwsp} cuts output`,
 			whatHappened: `it cloned ${remote}`,
 		});
-		expect<unknown>(result.text.split("\n")[0]).toBe(
+		const lines = result.text.split("\n");
+		expect<unknown>(lines[0]).toBe(
+			"held back: this draft names local context that cannot be redacted (private-remote).",
+		);
+		expect<unknown>(lines[1]).toBe(
 			"removed forbidden characters from: summary",
 		);
 		expect<unknown>(env.store.getNote(1)?.bytes).toBe(

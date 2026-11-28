@@ -123,12 +123,21 @@ describe("draftId", () => {
 		expect<unknown>(base).toMatch(/^[0-9a-f]{16}$/);
 	});
 
-	test("it is the first 16 hexadecimal characters of the SHA-256 of the four values joined by line feeds", () => {
+	test("it is the first 16 hexadecimal characters of the SHA-256 of the JSON array of the four values (R11)", () => {
 		const expected = createHash("sha256")
-			.update(`npm/left-pad\n${bytes}\n/work/a/sub\n/work/a`)
+			.update(JSON.stringify(["npm/left-pad", bytes, "/work/a/sub", "/work/a"]))
 			.digest("hex")
 			.slice(0, 16);
 		expect<unknown>(base).toBe(expected);
+	});
+
+	test("a line feed in a directory cannot move the boundary between two values (R11)", () => {
+		expect<unknown>(draftId("npm/left-pad", bytes, "a\nb", "c")).not.toBe(
+			draftId("npm/left-pad", bytes, "a", "b\nc"),
+		);
+		expect<unknown>(draftId("npm/left-pad", "x\ny", "z", "w")).not.toBe(
+			draftId("npm/left-pad", "x", "y\nz", "w"),
+		);
 	});
 
 	test("the same four values give the same id", () => {

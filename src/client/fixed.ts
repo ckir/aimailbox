@@ -33,9 +33,11 @@ export function fixedBytes(content: NoteContent): string {
 }
 
 /**
- * The first 16 hexadecimal characters of the SHA-256 of the four values joined by line
- * feeds. The two directories are part of the id, so one text drafted from two directories
- * is two drafts and neither overwrites the other's recorded origin.
+ * The first 16 hexadecimal characters of the SHA-256 of the JSON array of the four values
+ * (Ruling R11: a join by line feeds let a line feed in a directory move the boundary between
+ * two values, so two origins could share one id). The two directories are part of the id, so
+ * one text drafted from two directories is two drafts and neither overwrites the other's
+ * recorded origin.
  */
 export function draftId(
 	box: string,
@@ -44,6 +46,6 @@ export function draftId(
 	workspaceDir: string,
 ): string {
 	const hasher = new Bun.CryptoHasher("sha256");
-	hasher.update([box, bytes, callDir, workspaceDir].join("\n"));
+	hasher.update(JSON.stringify([box, bytes, callDir, workspaceDir]));
 	return hasher.digest("hex").slice(0, 16);
 }
