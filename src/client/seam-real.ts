@@ -151,7 +151,7 @@ export type RealGitOptions = {
 	extraEnv?: Readonly<Record<string, string>>;
 };
 
-/** `git` as a child process: five-variable environment, a time limit, a cap on stdout. */
+/** `git` as a child process: four-variable environment, a time limit, a cap on stdout. */
 export function realGit(options: RealGitOptions = {}): Seam["git"] {
 	const source = options.env ?? process.env;
 	const timeoutMs = options.timeoutMs ?? LIMITS.gitCommandMs;

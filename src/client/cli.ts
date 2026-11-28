@@ -59,19 +59,20 @@ type Command =
 	| { name: "policy-allow"; directory: string }
 	| { name: "status" };
 
-/** `refused` is a command's own refusal of an argument (exit 2); without it, the usage text. */
+/** `refused` is a command's own refusal of an argument (a ready result); without it, the usage text. */
 type Parsed =
 	| { ok: true; command: Command }
 	| { ok: false; refused?: CommandResult };
 
 /**
  * A command's own argument check, settled here so that a refused command opens no store: it
- * creates no store file, and a damaged store cannot turn the exit 2 into an exit 3. The texts
- * are the commands' own, which still check for a direct call.
+ * creates no store file, and a damaged store cannot turn the refusal into an exit 3. The texts
+ * and exit codes are the commands' own, which still check for a direct call: exit 2 for a bad
+ * argument, exit 1 for a malformed note number (Ruling R17: the unknown-note family).
  */
-const refuse = (text: string): Parsed => ({
+const refuse = (text: string, exit: 1 | 2 = 2): Parsed => ({
 	ok: false,
-	refused: { text, exit: 2 },
+	refused: { text, exit },
 });
 
 type Spec = {
@@ -165,7 +166,7 @@ function parse(argv: readonly string[]): Parsed {
 			});
 			if (args === undefined) return { ok: false };
 			const id = args.positionals[0] as string;
-			if (!NOTE_ID.test(id)) return refuse(BAD_NOTE_NUMBER);
+			if (!NOTE_ID.test(id)) return refuse(BAD_NOTE_NUMBER, 1);
 			return { ok: true, command: { name: "read", id } };
 		}
 		case "draft": {

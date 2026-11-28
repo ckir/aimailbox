@@ -448,34 +448,38 @@ describe("draft: --file, standard input and --redact", () => {
 });
 
 describe("a command's own argument refusal comes before the store is opened", () => {
-	const refused: [string[], string][] = [
+	// Ruling R17: a malformed note number is the unknown-note family, exit 1, as runRead gives it
+	const refused: [string[], string, 1 | 2][] = [
 		[
 			["send", "not-an-id"],
 			"a draft id is 16 lowercase hexadecimal characters",
+			2,
 		],
 		[
 			["read", "banana"],
 			"no such note: not a note number (a note is named L<number>, for example L3)",
+			1,
 		],
-		[["draft", "x", "reply"], "kind must be problem or question"],
+		[["draft", "x", "reply"], "kind must be problem or question", 2],
 		[
 			["lookup", "x", "--group", "0"],
 			"--group must be a whole number of 1 or more",
+			2,
 		],
 	];
-	for (const [argv, text] of refused) {
-		test(`${argv.join(" ")}: exit 2, no store file is created`, async () => {
-			expect<unknown>(await run(argv)).toEqual({ text, exit: 2 });
+	for (const [argv, text, exit] of refused) {
+		test(`${argv.join(" ")}: exit ${exit}, no store file is created`, async () => {
+			expect<unknown>(await run(argv)).toEqual({ text, exit });
 			expect<unknown>(fs.existsSync(data)).toBe(false);
 		});
 
-		test(`${argv.join(" ")}: exit 2 even with an unreadable store file`, async () => {
+		test(`${argv.join(" ")}: exit ${exit} even with an unreadable store file`, async () => {
 			fs.mkdirSync(data, { recursive: true });
 			fs.writeFileSync(
 				storeFile(),
 				"this is not a database file. ".repeat(200),
 			);
-			expect<unknown>(await run(argv)).toEqual({ text, exit: 2 });
+			expect<unknown>(await run(argv)).toEqual({ text, exit });
 		});
 	}
 });
