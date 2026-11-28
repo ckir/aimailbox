@@ -1,0 +1,49 @@
+// The fixed bytes of a note and the id of a draft. The fixed bytes are what `draft` shows
+// and `send` stores (8.2: the bytes the human or the policy approves are the bytes kept), so
+// the serialisation is one function with one key order: the same content gives the same bytes
+// whatever order its keys arrived in.
+
+import type { NoteContent } from "../core/note.ts";
+
+/** The key order of the fixed bytes; `parentNoteNumber` comes last. */
+const KEY_ORDER = [
+	"formatVersion",
+	"kind",
+	"summary",
+	"version",
+	"failureSignature",
+	"whatWasDone",
+	"whatHappened",
+	"whatWasExpected",
+	"workaround",
+	"freeText",
+	"parentNoteNumber",
+] as const;
+
+/** JSON with a two-space indent, the keys in `KEY_ORDER`, absent keys left out, one line feed at the end. */
+export function fixedBytes(content: NoteContent): string {
+	const source = content as Record<string, unknown>;
+	const ordered: Record<string, unknown> = {};
+	for (const key of KEY_ORDER) {
+		if (Object.hasOwn(source, key) && source[key] !== undefined) {
+			ordered[key] = source[key];
+		}
+	}
+	return `${JSON.stringify(ordered, null, 2)}\n`;
+}
+
+/**
+ * The first 16 hexadecimal characters of the SHA-256 of the four values joined by line
+ * feeds. The two directories are part of the id, so one text drafted from two directories
+ * is two drafts and neither overwrites the other's recorded origin.
+ */
+export function draftId(
+	box: string,
+	bytes: string,
+	callDir: string,
+	workspaceDir: string,
+): string {
+	const hasher = new Bun.CryptoHasher("sha256");
+	hasher.update([box, bytes, callDir, workspaceDir].join("\n"));
+	return hasher.digest("hex").slice(0, 16);
+}
