@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { LIMITS } from "../core/limits.ts";
 import { prepareDraft } from "../core/note.ts";
+import type { Seam } from "./seam.ts";
 import {
 	type DraftRow,
 	type NewNote,
@@ -59,7 +60,7 @@ function note(overrides: Partial<NewNote> = {}): NewNote {
 	};
 }
 
-async function open(file = dbPath, seam = testSeam(dir)): Promise<Store> {
+async function open(file = dbPath, seam: Seam = testSeam(dir)): Promise<Store> {
 	const result = await openStore(file, seam);
 	if (!result.ok) throw new Error(`openStore: ${result.error}`);
 	return result.value;
@@ -333,6 +334,44 @@ describe("notes", () => {
 		expect<unknown>(store.notesForBox(evil)).toEqual([]);
 		expect<unknown>(store.skipped()).toBe(1);
 		expect<unknown>(store.counts().pending).toBe(2);
+	});
+});
+
+describe("first creation of the store", () => {
+	test("two first opens of one missing path at once: both succeed on one valid database", async () => {
+		const [a, b] = await Promise.all([
+			openStore(dbPath, testSeam(dir)),
+			openStore(dbPath, testSeam(dir)),
+		]);
+		if (!a.ok || !b.ok) throw new Error("an open failed");
+		const written = a.value.putNote(note());
+		expect<unknown>(b.value.notesForBox("npm/left-pad")).toEqual([written]);
+		const again = await open();
+		expect<unknown>(again.notesForBox("npm/left-pad")).toEqual([written]);
+		expect<unknown>(fs.statSync(dbPath).mode & 0o777).toBe(0o600);
+	});
+
+	test("a store with rows is never replaced by a later openStore", async () => {
+		const first = await open();
+		const written = first.putNote(note());
+		const second = await open(dbPath, testSeam(dir));
+		expect<unknown>(second.notesForBox("npm/left-pad")).toEqual([written]);
+	});
+
+	test("a later openStore that saw the file missing (the race window) does not replace it", async () => {
+		const first = await open();
+		const written = first.putNote(note());
+		// another process checked before the file existed: its check says missing, the file is there
+		const inner = testSeam(dir);
+		const late: Seam = {
+			...inner,
+			fs: { ...inner.fs, exists: async () => false },
+		};
+		const second = await open(dbPath, late);
+		expect<unknown>(second.notesForBox("npm/left-pad")).toEqual([written]);
+		expect<unknown>(first.notesForBox("npm/left-pad")).toEqual([written]);
+		const third = await open();
+		expect<unknown>(third.notesForBox("npm/left-pad")).toEqual([written]);
 	});
 });
 

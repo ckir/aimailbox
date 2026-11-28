@@ -20,6 +20,8 @@ export type Seam = {
 			maxBytes: number,
 		): Promise<string | undefined | "too-long">;
 		writeTextAtomic(path: string, text: string, mode: number): Promise<void>;
+		/** Creates an empty file with exactly `mode`: true when this call created it, false when it already existed; other errors throw. */
+		createExclusive(path: string, mode: number): Promise<boolean>;
 		mkdirp(path: string, mode: number): Promise<void>;
 		realPath(path: string): Promise<string | undefined>;
 		exists(path: string): Promise<boolean>;

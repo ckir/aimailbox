@@ -197,7 +197,8 @@ export async function openStore(
 	try {
 		if (!(await seam.fs.exists(path))) {
 			await seam.fs.mkdirp(dirname(path), 0o700);
-			await seam.fs.writeTextAtomic(path, "", 0o600);
+			// exclusive: a store another process created since the check is never replaced
+			await seam.fs.createExclusive(path, 0o600);
 		}
 		db = new Database(path);
 		if (!Number.isSafeInteger(LIMITS.storeBusyMs) || LIMITS.storeBusyMs < 0)

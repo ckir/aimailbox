@@ -45,6 +45,47 @@ describe("realFs.writeTextAtomic", () => {
 	});
 });
 
+describe("realFs.createExclusive", () => {
+	test("creates an empty file with exactly the mode, whatever the umask", async () => {
+		const before = process.umask(0o077);
+		try {
+			const file = path.join(root, "exclusive-644");
+			expect<unknown>(await realFs.createExclusive(file, 0o644)).toBe(true);
+			expect<unknown>(fs.statSync(file).mode & 0o777).toBe(0o644);
+			expect<unknown>(fs.readFileSync(file, "utf8")).toBe("");
+		} finally {
+			process.umask(before);
+		}
+		const permissive = process.umask(0o000);
+		try {
+			const file = path.join(root, "exclusive-600");
+			expect<unknown>(await realFs.createExclusive(file, 0o600)).toBe(true);
+			expect<unknown>(fs.statSync(file).mode & 0o777).toBe(0o600);
+		} finally {
+			process.umask(permissive);
+		}
+	});
+
+	test("a second call returns false and leaves the content and the mode unchanged", async () => {
+		const file = path.join(root, "exclusive-twice");
+		expect<unknown>(await realFs.createExclusive(file, 0o600)).toBe(true);
+		fs.writeFileSync(file, "rows");
+		expect<unknown>(await realFs.createExclusive(file, 0o644)).toBe(false);
+		expect<unknown>(fs.readFileSync(file, "utf8")).toBe("rows");
+		expect<unknown>(fs.statSync(file).mode & 0o777).toBe(0o600);
+	});
+
+	test("an error other than an existing file throws", async () => {
+		let failed = false;
+		try {
+			await realFs.createExclusive(path.join(root, "no", "such", "dir"), 0o600);
+		} catch {
+			failed = true;
+		}
+		expect<unknown>(failed).toBe(true);
+	});
+});
+
 describe("realFs.mkdirp", () => {
 	test("creates every missing directory with the given mode", async () => {
 		const dir = path.join(root, "m", "n");

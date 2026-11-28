@@ -102,6 +102,23 @@ export const realFs: Seam["fs"] = {
 		}
 	},
 
+	async createExclusive(file, mode) {
+		let handle: fs.promises.FileHandle;
+		try {
+			// "wx": O_CREAT | O_EXCL, so a file another process created first is never touched
+			handle = await fsp.open(file, "wx", mode);
+		} catch (error) {
+			if (errorCode(error) === "EEXIST") return false;
+			throw error;
+		}
+		try {
+			await handle.chmod(mode); // the umask must not change the mode that was asked for
+		} finally {
+			await handle.close();
+		}
+		return true;
+	},
+
 	async mkdirp(directory, mode) {
 		await fsp.mkdir(directory, { recursive: true, mode });
 	},
