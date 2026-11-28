@@ -8,6 +8,7 @@ import type { NoteContent } from "../core/note.ts";
 import { fakeSecret, randomAlnum } from "../core/secret-fixtures.ts";
 import { runDraft } from "./draft.ts";
 import { draftId, fixedBytes } from "./fixed.ts";
+import { runLookup } from "./lookup.ts";
 import { shellQuote, showPath } from "./paths.ts";
 import { allowDirectory } from "./policy-file.ts";
 import type { Seam } from "./seam.ts";
@@ -1221,5 +1222,150 @@ describe("the client's own failure", () => {
 			exit: 3,
 		});
 		expect<unknown>(env.store.getDraft(id, TEST_NOW)).toBeDefined();
+	});
+});
+
+describe("an origin with a remote that cannot be compared (capstone AB-1)", () => {
+	const REPO_REMOTE = "https://example.com/acme/rtk.git";
+	const REPO_CANONICAL = "example.com/acme/rtk";
+	const PLACEHOLDER = "unparsable-remote";
+
+	/** Runs the real git in `dir`; fails the test on a git error. */
+	function gitIn(dir: string, ...args: string[]): void {
+		const run = Bun.spawnSync(["git", ...args], {
+			cwd: dir,
+			env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: "1" },
+		});
+		if (run.exitCode !== 0) throw new Error(`git ${args[0]} failed`);
+	}
+
+	/** A seam over the real git (the test seam's own), called from `cwd`. */
+	function realSeam(cwd: string): TestSeam {
+		return testSeam(root, {
+			cwd,
+			homeDir: home,
+			env: { AIMAILBOX_CONFIG_DIR: config },
+		});
+	}
+
+	/** `work` becomes a repository with a parsable remote and, when given, a second one that is not. */
+	function makeRepo(unparsable: string | undefined): void {
+		gitIn(work, "init", "-q");
+		gitIn(work, "remote", "add", "origin", REPO_REMOTE);
+		if (unparsable !== undefined) {
+			gitIn(work, "remote", "add", "upstream", unparsable);
+		}
+	}
+
+	async function openEnv(): Promise<Env> {
+		const seam = realSeam(work);
+		const opened = await openStore(dbPath, seam);
+		if (!opened.ok) throw new Error(`openStore: ${opened.error}`);
+		return {
+			seam,
+			store: opened.value,
+			at: (cwd, options) =>
+				options?.git === undefined ? realSeam(cwd) : makeSeam(cwd, options),
+		};
+	}
+
+	const rules = (): object =>
+		policy("allow", [
+			{ remote: "example.com/acme/elsewhere", mode: "deny" },
+			{ directory: other, mode: "allow" },
+		]);
+
+	test("drafted where git printed a remote that cannot be compared, sent from another directory: pending/needs-human", async () => {
+		const unparsable = path.join(root, "upstream-checkout");
+		const env = await openEnv();
+		makeRepo(unparsable);
+		writePolicy(rules());
+		const id = await draftOn(env);
+		const sender = realSeam(other);
+		expect<unknown>(await runSend(sender, env.store, id)).toEqual({
+			text: confirmText(work),
+			exit: 1,
+		});
+		expectNote(env, 1, "pending", "needs-human");
+	});
+
+	test("drafted where every remote can be compared: still pending/not connected", async () => {
+		const env = await openEnv();
+		makeRepo(undefined);
+		writePolicy(rules());
+		const id = await draftOn(env);
+		const sender = realSeam(other);
+		expect<unknown>(await runSend(sender, env.store, id)).toEqual({
+			text: SAVED(1),
+			exit: 0,
+		});
+		expectNote(env, 1, "pending", "not-connected");
+		expect<unknown>(noteRow(env, 1)?.remotes).toEqual([REPO_CANONICAL]);
+	});
+
+	test("the draft row and the note keep a placeholder for the remote, never its URL", async () => {
+		const unparsable = path.join(root, "upstream-checkout");
+		const env = await openEnv();
+		makeRepo(unparsable);
+		writePolicy(rules());
+		const id = await draftOn(env);
+		const row = stored(env, id);
+		expect<unknown>(row.remotes).toEqual([REPO_CANONICAL, PLACEHOLDER]);
+		await runSend(realSeam(other), env.store, id);
+		expect<unknown>(noteRow(env, 1)?.remotes).toEqual([
+			REPO_CANONICAL,
+			PLACEHOLDER,
+		]);
+		const everything = JSON.stringify([row, noteRow(env, 1)]);
+		expect<unknown>(everything.includes("upstream-checkout")).toBe(false);
+	});
+
+	test("two remotes that cannot be compared keep two placeholders", async () => {
+		const env = await openEnv();
+		makeRepo(path.join(root, "one-checkout"));
+		gitIn(work, "remote", "add", "second", path.join(root, "two-checkout"));
+		writePolicy(rules());
+		const id = await draftOn(env);
+		expect<unknown>(stored(env, id).remotes).toEqual([
+			REPO_CANONICAL,
+			PLACEHOLDER,
+			PLACEHOLDER,
+		]);
+	});
+
+	test("a veto note from such a repository still shows from a directory sharing its parsable remote, and from no other", async () => {
+		const env = await openEnv();
+		makeRepo(path.join(root, "upstream-checkout"));
+		writePolicy(rules());
+		fs.writeFileSync(path.join(work, ".aimailbox-veto"), "");
+		const id = await draftOn(env);
+		expect<unknown>(
+			(await runSend(realSeam(other), env.store, id)).text.includes(
+				"not sent: this repository has a veto file",
+			),
+		).toBe(true);
+		expectNote(env, 1, "local-only", "veto");
+		const sharing = env.at(other, {
+			git: scriptedGit({
+				"rev-parse": `${other}\n`,
+				config: `remote.origin.url ${REPO_REMOTE}\n`,
+			}),
+		});
+		const shown = await runLookup(sharing, env.store, {
+			target: BOX,
+			group: 1,
+		});
+		expect<unknown>(shown.text.includes("local only: veto")).toBe(true);
+		const stranger = env.at(other, {
+			git: scriptedGit({
+				"rev-parse": `${other}\n`,
+				config: "remote.origin.url https://example.com/acme/unrelated.git\n",
+			}),
+		});
+		const hidden = await runLookup(stranger, env.store, {
+			target: BOX,
+			group: 1,
+		});
+		expect<unknown>(hidden.text.includes("local only: veto")).toBe(false);
 	});
 });

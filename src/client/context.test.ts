@@ -3,9 +3,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { LIMITS } from "../core/limits.ts";
+import { canonicalRemote } from "../core/policy.ts";
 import {
 	policyCall,
 	scanContext,
+	UNPARSABLE_REMOTE,
 	type Workspace,
 	workspaceFacts,
 } from "./context.ts";
@@ -1043,5 +1045,11 @@ describe("policyCall", () => {
 			vetoed: false,
 		});
 		expect<unknown>(policyCall(ws, true).vetoed).toBe(true);
+	});
+});
+
+describe("UNPARSABLE_REMOTE", () => {
+	test("is a value canonicalRemote refuses, so it never matches a remote rule", () => {
+		expect<unknown>(canonicalRemote(UNPARSABLE_REMOTE)).toBeUndefined();
 	});
 });

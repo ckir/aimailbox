@@ -17,7 +17,12 @@ import {
 	scanOutgoing,
 } from "../core/scanner.ts";
 import { stripForbidden } from "../core/text.ts";
-import { scanContext, workspaceFacts } from "./context.ts";
+import {
+	scanContext,
+	UNPARSABLE_REMOTE,
+	type Workspace,
+	workspaceFacts,
+} from "./context.ts";
 import {
 	draftId,
 	fixedBytes,
@@ -47,6 +52,16 @@ const CLIENT_FAILED =
 	"the client failed while fixing the draft; nothing was sent.";
 
 const fail = (text: string, exit: 1 | 2 | 3): CommandResult => ({ text, exit });
+
+/** The remotes a draft or note keeps: the canonical ones, then one placeholder for each refused one. */
+function storedRemotes(
+	ws: Pick<Workspace, "remotes" | "refusedRemotes">,
+): string[] {
+	return [
+		...ws.remotes,
+		...Array.from({ length: ws.refusedRemotes }, () => UNPARSABLE_REMOTE),
+	];
+}
 
 /** The kinds of every finding, each once, sorted. */
 function kindsOf(findings: readonly ContextFinding[]): string[] {
@@ -244,7 +259,7 @@ async function draft(
 			bytes,
 			workspaceDir: ws.workspaceDir,
 			callDir: ws.callDir,
-			remotes: [...ws.remotes],
+			remotes: storedRemotes(ws),
 			createdAt: seam.now(),
 		});
 		const head = [
@@ -274,7 +289,7 @@ async function draft(
 			provenance: "pre-read",
 			workspaceDir: ws.workspaceDir,
 			callDir: ws.callDir,
-			remotes: [...ws.remotes],
+			remotes: storedRemotes(ws),
 			createdAt: seam.now(),
 			formatVersion: 1,
 		});

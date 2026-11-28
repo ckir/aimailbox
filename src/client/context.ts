@@ -9,6 +9,15 @@ import type { ScanContext } from "../core/scanner.ts";
 import { resolvePath } from "./paths.ts";
 import type { Seam } from "./seam.ts";
 
+/**
+ * What a draft stores for each remote git printed that `canonicalRemote` refused: never the
+ * raw URL (it may hold a path or credentials), only this fixed text. The value must stay one
+ * `canonicalRemote` refuses, so that `send`, which hands the stored remotes to the policy as
+ * the origin's raw remotes, still sees "a remote that cannot be compared" and fails closed;
+ * and it never equals a canonical remote, so it matches no rule and no other workspace.
+ */
+export const UNPARSABLE_REMOTE = "unparsable-remote";
+
 export type Workspace = {
 	/** The call directory, resolved by `resolvePath`. */
 	callDir: string;
