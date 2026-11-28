@@ -17,7 +17,7 @@ type Recorded = { args: readonly string[]; cwd: string };
 const ARGS = {
 	topLevel: ["rev-parse", "--show-toplevel"],
 	remotes: ["config", "--get-regexp", "^remote\\..*\\.url$"],
-	branches: ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+	branches: ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
 	originHead: ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
 	current: ["branch", "--show-current"],
 } as const;
@@ -313,6 +313,42 @@ describe("workspaceFacts: remotes", () => {
 		expect<unknown>(ws.refusedRemotes).toBe(0);
 	});
 
+	test("a remote name with a space keeps its url, as git printed it", async () => {
+		const dir = freshDir("space-remote");
+		const { git } = scriptedGit({
+			"rev-parse": `${dir}\n`,
+			config: "remote.a b.url git@github.com:me/repo.git\n",
+		});
+		const ws = await workspaceFacts(testSeam(root, { cwd: dir, git }));
+		expect<unknown>(ws.rawRemotes).toEqual(["git@github.com:me/repo.git"]);
+		expect<unknown>(ws.remotes).toEqual(["github.com/me/repo"]);
+	});
+
+	test("a real repository with a remote name that has a space", async () => {
+		const { dir, seam } = await makeRepo("space-real");
+		await run(
+			seam,
+			dir,
+			"config",
+			"remote.a b.url",
+			"git@github.com:me/repo.git",
+		);
+		const ws = await workspaceFacts(seam);
+		expect<unknown>(ws.rawRemotes).toEqual(["git@github.com:me/repo.git"]);
+		expect<unknown>(ws.remotes).toEqual(["github.com/me/repo"]);
+	});
+
+	test("a url with spaces keeps them: only the first space after the key splits", async () => {
+		const dir = freshDir("space-url");
+		const { git } = scriptedGit({
+			"rev-parse": `${dir}\n`,
+			config: "remote.x.url /path with space/repo\n",
+		});
+		const ws = await workspaceFacts(testSeam(root, { cwd: dir, git }));
+		expect<unknown>(ws.rawRemotes).toEqual(["/path with space/repo"]);
+		expect<unknown>(ws.refusedRemotes).toBe(1);
+	});
+
 	test("a printed line that is not a remote url, or has no value, is ignored", async () => {
 		const dir = freshDir("odd-lines");
 		const { git } = scriptedGit({
@@ -365,6 +401,43 @@ describe("workspaceFacts: branches", () => {
 			"symbolic-ref",
 			"refs/remotes/origin/HEAD",
 			"refs/remotes/origin/trunk/main",
+		);
+		const ws = await workspaceFacts(seam);
+		expect<unknown>(ws.branches).toEqual(["other"]);
+	});
+
+	test("a tag with the name of a branch does not hide the branch", async () => {
+		const { dir, seam } = await makeRepo("tag-branch");
+		await run(seam, dir, "branch", "v1");
+		await run(seam, dir, "tag", "v1");
+		const ws = await workspaceFacts(seam);
+		expect<unknown>(ws.branches).toEqual(["v1"]);
+	});
+
+	test("a tag named main does not make the main branch look private", async () => {
+		const { dir, seam } = await makeRepo("tag-main");
+		await run(seam, dir, "branch", "other");
+		await run(seam, dir, "tag", "main");
+		const ws = await workspaceFacts(seam);
+		expect<unknown>(ws.branches).toEqual(["other"]);
+	});
+
+	test("a tag named like origin/develop does not hide the default branch: remotes/origin/ is stripped too", async () => {
+		const { dir, seam } = await makeRepo("tag-origin");
+		await run(seam, dir, "branch", "develop");
+		await run(seam, dir, "branch", "other");
+		await run(seam, dir, "update-ref", "refs/remotes/origin/develop", "HEAD");
+		await run(
+			seam,
+			dir,
+			"symbolic-ref",
+			"refs/remotes/origin/HEAD",
+			"refs/remotes/origin/develop",
+		);
+		await run(seam, dir, "tag", "origin/develop");
+		// real git prints the ambiguous short name with its prefix
+		expect<unknown>((await seam.git(ARGS.originHead, dir)).stdout.trim()).toBe(
+			"remotes/origin/develop",
 		);
 		const ws = await workspaceFacts(seam);
 		expect<unknown>(ws.branches).toEqual(["other"]);

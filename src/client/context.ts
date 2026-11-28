@@ -35,7 +35,7 @@ export type Workspace = {
 const ARGS = {
 	topLevel: ["rev-parse", "--show-toplevel"],
 	remotes: ["config", "--get-regexp", "^remote\\..*\\.url$"],
-	branches: ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+	branches: ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
 	originHead: ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
 	current: ["branch", "--show-current"],
 } as const;
@@ -71,21 +71,20 @@ function unique(values: readonly string[]): string[] {
 	return [...new Set(values)];
 }
 
-/** `remote.<name>.url <value>` lines; the value as git printed it. */
+/** `remote.<name>.url <value>`: the name may hold a space, the value is kept as printed. */
+const REMOTE_LINE = /^remote\.(.+)\.url (.*)$/;
+
 function remoteUrls(text: string): string[] {
 	const urls: string[] = [];
 	for (const line of lines(text)) {
-		const space = line.indexOf(" ");
-		if (space < 0) continue;
-		const key = line.slice(0, space);
-		if (!key.startsWith("remote.") || !key.endsWith(".url")) continue;
-		const value = line.slice(space + 1);
-		if (value !== "") urls.push(value);
+		const value = REMOTE_LINE.exec(line)?.[2];
+		if (value !== undefined && value !== "") urls.push(value);
 	}
 	return unique(urls);
 }
 
-const ORIGIN_PREFIX = "origin/";
+// git prints the short name with a longer prefix when a tag has the same name
+const ORIGIN_PREFIXES = ["remotes/origin/", "origin/"];
 
 async function readPackageJson(
 	seam: Seam,
@@ -218,11 +217,8 @@ export async function workspaceFacts(seam: Seam): Promise<Workspace> {
 	if (originHeadOut.ok) {
 		const target = lines(originHeadOut.stdout)[0];
 		if (target !== undefined) {
-			defaults.add(
-				target.startsWith(ORIGIN_PREFIX)
-					? target.slice(ORIGIN_PREFIX.length)
-					: target,
-			);
+			const prefix = ORIGIN_PREFIXES.find((p) => target.startsWith(p));
+			defaults.add(prefix === undefined ? target : target.slice(prefix.length));
 		}
 	}
 	const names = branchesOut.ok ? lines(branchesOut.stdout) : [];
