@@ -132,6 +132,16 @@ export const realFs: Seam["fs"] = {
 		}
 	},
 
+	async entryExists(file) {
+		try {
+			await fsp.lstat(file);
+			return true;
+		} catch (error) {
+			if (isMissing(error)) return false;
+			throw error;
+		}
+	},
+
 	async exists(file) {
 		try {
 			await fsp.stat(file);

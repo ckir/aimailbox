@@ -139,7 +139,8 @@ export async function isVetoed(
 ): Promise<boolean> {
 	const base = ws.workspaceDir.replace(/\/+$/, "");
 	try {
-		return await seam.fs.exists(`${base}/${VETO_FILE}`);
+		// lstat: a dangling or looping symbolic link named so is an entry too (R25)
+		return await seam.fs.entryExists(`${base}/${VETO_FILE}`);
 	} catch {
 		return true;
 	}
@@ -150,6 +151,9 @@ async function decideWith(
 	loaded: Loaded,
 	ws: Place,
 ): Promise<Decision> {
+	// the veto depends on the workspace directory only, so it is known before the call
+	// directory is resolved and survives a call directory that cannot be (R26)
+	const vetoed = await isVetoed(seam, ws);
 	let directory: string;
 	try {
 		directory = await resolvePath(seam, ws.callDir);
@@ -158,7 +162,7 @@ async function decideWith(
 		// consulted, and above all not the default mode
 		const resolution: Resolution = {
 			mode: "deny",
-			vetoed: false,
+			vetoed,
 			unattendedPostRead: false,
 		};
 		return {
@@ -168,7 +172,6 @@ async function decideWith(
 			directory: ws.callDir,
 		};
 	}
-	const vetoed = await isVetoed(seam, ws);
 	const resolution = resolvePolicy(loaded.policy, {
 		directory,
 		remotes: ws.rawRemotes,

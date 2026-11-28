@@ -26,9 +26,23 @@ describe("realFs.writeTextAtomic", () => {
 	});
 
 	test("the mode is exact whatever the umask", async () => {
-		const file = path.join(root, "mode-644.txt");
-		await realFs.writeTextAtomic(file, "x", 0o644);
-		expect<unknown>(fs.statSync(file).mode & 0o777).toBe(0o644);
+		// a restrictive umask would leave 0o600 without the chmod; a permissive one must not widen
+		const before = process.umask(0o077);
+		try {
+			const file = path.join(root, "mode-644.txt");
+			await realFs.writeTextAtomic(file, "x", 0o644);
+			expect<unknown>(fs.statSync(file).mode & 0o777).toBe(0o644);
+		} finally {
+			process.umask(before);
+		}
+		const permissive = process.umask(0o000);
+		try {
+			const file = path.join(root, "mode-600.txt");
+			await realFs.writeTextAtomic(file, "x", 0o600);
+			expect<unknown>(fs.statSync(file).mode & 0o777).toBe(0o600);
+		} finally {
+			process.umask(permissive);
+		}
 	});
 
 	test("a failed rename throws and leaves no temporary file", async () => {
@@ -168,6 +182,73 @@ describe("realFs.realPath and exists", () => {
 		expect<unknown>(await realFs.exists(path.join(root, "rp-none"))).toBe(
 			false,
 		);
+	});
+});
+
+describe("realFs.entryExists", () => {
+	const dir = (): string => {
+		const made = fs.mkdtempSync(path.join(root, "entry-"));
+		return made;
+	};
+	const probe = path.join(os.tmpdir(), `aimb-entry-probe-${process.pid}`);
+	const hasMkfifo = spawnSync("mkfifo", [probe]).status === 0;
+	fs.rmSync(probe, { force: true });
+	if (!hasMkfifo)
+		console.log(
+			"SKIPPED: the FIFO entryExists test, because mkfifo is not available",
+		);
+
+	test("true for a file, a directory, a live link to a file and one to a directory", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "file"), "");
+		fs.mkdirSync(path.join(base, "sub"));
+		fs.symlinkSync(path.join(base, "file"), path.join(base, "link-file"));
+		fs.symlinkSync(path.join(base, "sub"), path.join(base, "link-dir"));
+		for (const name of ["file", "sub", "link-file", "link-dir"]) {
+			expect<unknown>(await realFs.entryExists(path.join(base, name))).toBe(
+				true,
+			);
+		}
+	});
+
+	test("true for a dangling link and a link loop, which exists does not see", async () => {
+		const base = dir();
+		fs.symlinkSync(path.join(base, "nothing"), path.join(base, "dangling"));
+		fs.symlinkSync(path.join(base, "loop-b"), path.join(base, "loop-a"));
+		fs.symlinkSync(path.join(base, "loop-a"), path.join(base, "loop-b"));
+		expect<unknown>(await realFs.entryExists(path.join(base, "dangling"))).toBe(
+			true,
+		);
+		expect<unknown>(await realFs.entryExists(path.join(base, "loop-a"))).toBe(
+			true,
+		);
+		expect<unknown>(await realFs.exists(path.join(base, "dangling"))).toBe(
+			false,
+		);
+	});
+
+	(hasMkfifo ? test : test.skip)("true for a FIFO", async () => {
+		const base = dir();
+		const fifo = path.join(base, "fifo");
+		expect<unknown>(spawnSync("mkfifo", [fifo]).status).toBe(0);
+		expect<unknown>(await realFs.entryExists(fifo)).toBe(true);
+	});
+
+	test("false for a missing entry and for a path below a file", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "file"), "");
+		expect<unknown>(await realFs.entryExists(path.join(base, "none"))).toBe(
+			false,
+		);
+		expect<unknown>(
+			await realFs.entryExists(path.join(base, "file", "below")),
+		).toBe(false);
+	});
+
+	test("an error other than a missing entry throws", async () => {
+		await expect(
+			realFs.entryExists(`${root}/bad${String.fromCharCode(0)}name`),
+		).rejects.toThrow();
 	});
 });
 

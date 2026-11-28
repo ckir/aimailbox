@@ -30,6 +30,12 @@ export type Seam = {
 		mkdirp(path: string, mode: number): Promise<void>;
 		realPath(path: string): Promise<string | undefined>;
 		exists(path: string): Promise<boolean>;
+		/**
+		 * True for any entry at `path` without following a symbolic link: a file, a directory,
+		 * a FIFO, a live or a dangling link. False when it is missing (ENOENT, ENOTDIR); any other
+		 * error throws.
+		 */
+		entryExists(path: string): Promise<boolean>;
 	};
 	os: {
 		homeDir(): string;

@@ -372,6 +372,35 @@ describe("loadPolicy and decide", () => {
 		);
 	});
 
+	test("a call directory that cannot be resolved, in a workspace with a veto file: vetoed (R26)", async () => {
+		const env = setup();
+		writePolicy(
+			env,
+			policyOf([{ directory: env.work, mode: "allow" }], {
+				defaultMode: "allow",
+				unattendedPostRead: true,
+			}),
+		);
+		fs.writeFileSync(`${env.work}/.aimailbox-veto`, "");
+		const sub = `${env.work}/sub`;
+		const ws = { callDir: sub, workspaceDir: env.work, rawRemotes: [] };
+		const d = await decide(throwingRealPath(env, [sub]), ws);
+		expect<unknown>(d.resolution).toEqual({
+			mode: "deny",
+			vetoed: true,
+			unattendedPostRead: false,
+		});
+		expect<unknown>(d.permission).toBe("no");
+		expect<unknown>(d.problem).toBe("unresolvable");
+		expect<unknown>(d.directory).toBe(sub);
+		// the same call without the veto file is the unchanged unresolvable deny
+		fs.rmSync(`${env.work}/.aimailbox-veto`);
+		const plain = await decide(throwingRealPath(env, [sub]), ws);
+		expect<unknown>(plain.resolution.vetoed).toBe(false);
+		expect<unknown>(plain.resolution.mode).toBe("deny");
+		expect<unknown>(plain.problem).toBe("unresolvable");
+	});
+
 	test("a readText throw is still not-json, not unresolvable", async () => {
 		const env = setup();
 		writePolicy(env, policyOf([]));
@@ -441,6 +470,39 @@ describe("the veto file", () => {
 		expect<unknown>(await isVetoed(env.seam, ws)).toBe(true);
 	});
 
+	test("any kind of entry counts, ruling R25 (overturns R8b): a dangling link, a loop and a link to a directory", async () => {
+		const env = setup();
+		const dangling = `${env.dir}/dangling`;
+		fs.mkdirSync(dangling);
+		fs.symlinkSync(`${env.dir}/nothing`, `${dangling}/.aimailbox-veto`);
+		expect<unknown>(await isVetoed(env.seam, place(dangling))).toBe(true);
+		const loop = `${env.dir}/loop`;
+		fs.mkdirSync(loop);
+		fs.symlinkSync(`${loop}/.aimailbox-veto`, `${loop}/.aimailbox-veto`);
+		expect<unknown>(await isVetoed(env.seam, place(loop))).toBe(true);
+		const toDir = `${env.dir}/to-dir`;
+		fs.mkdirSync(toDir);
+		fs.symlinkSync(env.work, `${toDir}/.aimailbox-veto`);
+		expect<unknown>(await isVetoed(env.seam, place(toDir))).toBe(true);
+		const d = await decide(env.seam, place(dangling));
+		expect<unknown>(d.resolution.vetoed).toBe(true);
+		expect<unknown>(d.permission).toBe("no");
+	});
+
+	test("any kind of entry counts: a FIFO", async () => {
+		const env = setup();
+		const fifo = `${env.dir}/fifo-ws`;
+		fs.mkdirSync(fifo);
+		const made = Bun.spawnSync(["mkfifo", `${fifo}/.aimailbox-veto`]);
+		if (made.exitCode !== 0) {
+			console.log(
+				"SKIPPED: the FIFO veto check, because mkfifo is not available",
+			);
+			return;
+		}
+		expect<unknown>(await isVetoed(env.seam, place(fifo))).toBe(true);
+	});
+
 	test("any kind of entry counts: a directory, and a link to a file", async () => {
 		const env = setup();
 		fs.mkdirSync(`${env.work}/.aimailbox-veto`);
@@ -455,14 +517,14 @@ describe("the veto file", () => {
 		expect<unknown>(await isVetoed(env.seam, place(none))).toBe(false);
 	});
 
-	test("a veto that cannot be examined stands: a throw from exists is a veto", async () => {
+	test("a veto that cannot be examined stands: a throw from entryExists is a veto", async () => {
 		const env = setup();
 		writePolicy(env, policyOf([{ directory: env.dir, mode: "allow" }]));
 		const scripted: Seam = {
 			...env.seam,
 			fs: {
 				...env.seam.fs,
-				async exists() {
+				async entryExists() {
 					throw new Error("permission denied");
 				},
 			},
@@ -480,7 +542,7 @@ describe("the veto file", () => {
 			...env.seam,
 			fs: {
 				...env.seam.fs,
-				async exists(p) {
+				async entryExists(p) {
 					asked.push(p);
 					return false;
 				},

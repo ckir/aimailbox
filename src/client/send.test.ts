@@ -871,6 +871,45 @@ describe("veto", () => {
 		expect<unknown>(noteRow(env, 1)?.workspaceDir).toBe(work);
 	});
 
+	test("a dangling symbolic link named .aimailbox-veto is a veto, ruling R25 (overturns R8b)", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		fs.symlinkSync(
+			path.join(root, "nothing-here"),
+			path.join(work, ".aimailbox-veto"),
+		);
+		const id = await draftOn(env);
+		expect<unknown>(await runSend(env.seam, env.store, id)).toEqual({
+			text: vetoText(),
+			exit: 1,
+		});
+		expectNote(env, 1, "local-only", "veto");
+	});
+
+	test("a veto file and a call directory that cannot be resolved: local-only/veto, not pending/policy (R26)", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		fs.writeFileSync(path.join(work, ".aimailbox-veto"), "");
+		const id = await draftOn(env);
+		const real = env.seam;
+		const sender: Seam = {
+			...real,
+			fs: {
+				...real.fs,
+				async realPath(p) {
+					if (p === work) throw new Error("permission denied");
+					return real.fs.realPath(p);
+				},
+			},
+		};
+		const result = await runSend(sender, env.store, id);
+		expect<unknown>(result.exit).toBe(1);
+		expect<unknown>(result.text.split("\n").slice(0, 2)).toEqual(
+			vetoText().split("\n").slice(0, 2),
+		);
+		expectNote(env, 1, "local-only", "veto");
+	});
+
 	test("a veto that is a directory counts too", async () => {
 		const env = await setup();
 		writePolicy(policy("allow"));
