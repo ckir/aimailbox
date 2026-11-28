@@ -9,6 +9,7 @@ import { canonicalRemote } from "../core/policy.ts";
 import { fakeSecret } from "../core/secret-fixtures.ts";
 import { runDraft } from "./draft.ts";
 import { draftId, fixedBytes } from "./fixed.ts";
+import { runLookup } from "./lookup.ts";
 import type { Seam } from "./seam.ts";
 import { type NewNote, openStore, type Store } from "./store.ts";
 import { TEST_NOW, type TestSeam, testSeam } from "./testing.ts";
@@ -780,6 +781,56 @@ describe("the box's own notes", () => {
 		expect<unknown>(result.text).toContain(
 			"  L1 question | local only: veto | does it pad with zeros\n",
 		);
+	});
+
+	test("more than summariesPerGroup visible notes: that many lines, then the rest line lookup prints", async () => {
+		const env = await setup();
+		const extra = 3;
+		const total = LIMITS.summariesPerGroup + extra;
+		for (let i = 0; i < total; i += 1) env.store.putNote(note());
+		// neither a hidden nor a damaged note counts towards the rest
+		env.store.putNote(
+			note({ status: "local-only", reason: "context", workspaceDir: "/x" }),
+		);
+		env.store.putNote(note({ bytes: "not json" }));
+		const result = await run(env, PROBLEM);
+		const bytes = fixedBytes(contentOf(PROBLEM));
+		const id = draftId(BOX, bytes, work, work);
+		const lines: string[] = [];
+		for (let n = total; n > extra; n -= 1) {
+			lines.push(
+				`  L${n} question | pending: not connected | does it pad with zeros`,
+			);
+		}
+		lines.push(
+			`${extra} more not shown; next group: aimailbox lookup ${BOX} --group 2`,
+		);
+		expect<unknown>(result).toEqual({
+			text: cleanText(id, bytes, lines),
+			exit: 0,
+		});
+		// the rest line's count is what that lookup lists
+		const listed = await runLookup(env.seam, env.store, {
+			target: BOX,
+			group: 2,
+		});
+		const shown = listed.text
+			.split("\n")
+			.filter((line) => line.startsWith("  L"));
+		expect<unknown>(shown.length).toBe(extra);
+	});
+
+	test("exactly summariesPerGroup visible notes: every line, no rest line", async () => {
+		const env = await setup();
+		for (let i = 0; i < LIMITS.summariesPerGroup; i += 1) {
+			env.store.putNote(note());
+		}
+		const result = await run(env, PROBLEM);
+		const listed = result.text
+			.split("\n")
+			.filter((line) => line.startsWith("  L"));
+		expect<unknown>(listed.length).toBe(LIMITS.summariesPerGroup);
+		expect<unknown>(result.text).not.toContain("more not shown");
 	});
 
 	test("the kind is read from the validated bytes, not from the row column", async () => {

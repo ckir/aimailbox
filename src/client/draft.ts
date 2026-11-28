@@ -242,11 +242,19 @@ async function draft(
 	const keep = (fixed: NoteContent): CommandResult => {
 		const bytes = fixedBytes(fixed);
 		const id = draftId(box, bytes, ws.callDir, ws.workspaceDir);
-		const notes = store
+		// bounded (8.2): the first group, and the rest line `lookup` prints for the next one;
+		// the count is of the notes lookup lists: visible from here and valid
+		const all = store
 			.notesForBox(box)
 			.filter((note) => visibleFrom(note, ws))
 			.map(noteLine)
 			.filter((line): line is string => line !== undefined);
+		const notes = all.slice(0, LIMITS.summariesPerGroup);
+		if (all.length > notes.length) {
+			notes.push(
+				`${all.length - notes.length} more not shown; next group: ${COMMAND_NAME} lookup ${box} --group 2`,
+			);
+		}
 		store.putDraft({
 			draftId: id,
 			box,
