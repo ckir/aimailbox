@@ -439,6 +439,22 @@ describe("notes", () => {
 		expect<unknown>(store.skipped()).toBe(0);
 	});
 
+	test("a note row with a format_version other than 1 is skipped and counted", async () => {
+		const store = await open();
+		const good = store.putNote(note());
+		raw((db) => {
+			db.prepare(
+				`INSERT INTO notes (box, kind, bytes, status, reason, provenance, workspace_dir, call_dir, remotes_json, created_at, format_version)
+				VALUES ('npm/left-pad', 'question', ?, 'pending', 'not-connected', 'pre-read', '/w', '/w', '[]', 1, 2)`,
+			).run(validBytes());
+		});
+		expect<unknown>(store.notesForBox("npm/left-pad")).toEqual([good]);
+		expect<unknown>(store.skipped()).toBe(1);
+		expect<unknown>(store.getNote(2)).toBeUndefined();
+		expect<unknown>(store.boxes()).toEqual(["npm/left-pad"]);
+		expect<unknown>(store.skipped()).toBe(1);
+	});
+
 	test("the helper bytes are a valid draft", () => {
 		expect<unknown>(prepareDraft(JSON.parse(validBytes())).ok).toBe(true);
 	});

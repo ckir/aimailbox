@@ -1113,6 +1113,33 @@ describe("local context that has a fix (a home directory, a work directory)", ()
 		expect<unknown>(env.store.boxes()).toEqual([]);
 	});
 
+	test("a redaction that creates a secret match the first scan did not see is refused, nothing saved", async () => {
+		const env = await setup();
+		// the home directory's slash keeps the first scan from reading the URL userinfo rule
+		// (an unbroken run of 20 characters before "@"); the "~" that replaces it completes the run
+		const written = {
+			...PROBLEM,
+			whatHappened: `it called ://${home}+${"x".repeat(20)}@host`,
+		};
+		expect<unknown>(await run(env, written)).toEqual({
+			text: [
+				"held back: this draft names local context (home-dir); nothing was sent or saved.",
+				'a fixed redaction replaces a home directory with "~" and a working directory with "<workspace>".',
+				"to accept it, run the same draft command again with --redact",
+			].join("\n"),
+			exit: 1,
+		});
+		const result = await run(env, written, { redact: true });
+		expect<unknown>(result).toEqual({
+			text: [
+				"refused: the draft contains a secret (rule: url-credentials). Nothing was saved and nothing was sent.",
+				"remove it and draft again; if it is a real credential, rotate it.",
+			].join("\n"),
+			exit: 1,
+		});
+		nothingStored(env);
+	});
+
 	test("with --redact the fixed text is scanned again and the output is the clean output", async () => {
 		const env = await setup();
 		const result = await run(env, input(), { redact: true });
