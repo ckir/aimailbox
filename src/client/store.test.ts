@@ -8,6 +8,7 @@ import { prepareDraft } from "../core/note.ts";
 import type { Seam } from "./seam.ts";
 import {
 	type DraftRow,
+	isPruneSkippable,
 	type NewNote,
 	type NoteRow,
 	openStore,
@@ -212,6 +213,58 @@ describe("openStore: the prune of old drafts is best-effort (capstone CA-1)", ()
 			}
 		},
 	);
+
+	test("a foreign SQLite file with user_version 1 and no drafts table is unreadable", async () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const db = new Database(dbPath);
+		db.run("CREATE TABLE other (x TEXT)");
+		db.run("PRAGMA user_version = 1");
+		db.close();
+		expect<unknown>(await openStore(dbPath, testSeam(dir))).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+	});
+
+	test("a store whose drafts table lacks created_at is unreadable", async () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const db = new Database(dbPath);
+		db.run("CREATE TABLE drafts (draft_id TEXT)");
+		db.run("PRAGMA user_version = 1");
+		db.close();
+		expect<unknown>(await openStore(dbPath, testSeam(dir))).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+	});
+
+	test("isPruneSkippable: read-only, busy, locked and cannot-open codes by prefix; nothing else", () => {
+		for (const code of [
+			"SQLITE_READONLY",
+			"SQLITE_READONLY_DBMOVED",
+			"SQLITE_BUSY",
+			"SQLITE_BUSY_SNAPSHOT",
+			"SQLITE_LOCKED",
+			"SQLITE_LOCKED_SHAREDCACHE",
+			"SQLITE_CANTOPEN",
+			"SQLITE_CANTOPEN_ISDIR",
+		]) {
+			expect<unknown>(isPruneSkippable({ code })).toBe(true);
+		}
+		for (const bad of [
+			{ code: "SQLITE_ERROR" },
+			{ code: "SQLITE_CORRUPT" },
+			{ code: "SQLITE_NOTADB" },
+			{ code: 8 },
+			{},
+			"SQLITE_BUSY",
+			null,
+			undefined,
+			42,
+		]) {
+			expect<unknown>(isPruneSkippable(bad)).toBe(false);
+		}
+	});
 
 	test("a writable store still prunes an old draft on open", async () => {
 		await open();

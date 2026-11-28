@@ -184,6 +184,27 @@ function readDraft(row: DraftSql): DraftRow | undefined {
 	};
 }
 
+const SKIPPABLE_PRUNE_CODES = [
+	"SQLITE_READONLY",
+	"SQLITE_BUSY",
+	"SQLITE_LOCKED",
+	"SQLITE_CANTOPEN",
+];
+
+/**
+ * Whether a failed prune may be skipped: the store cannot be written now (read-only, busy,
+ * locked, cannot open for writing). The match is by prefix, so the extended codes count
+ * (SQLITE_READONLY_DBMOVED). Any other error means the file is not this client's store.
+ */
+export function isPruneSkippable(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const code = (error as { code?: unknown }).code;
+	return (
+		typeof code === "string" &&
+		SKIPPABLE_PRUNE_CODES.some((prefix) => code.startsWith(prefix))
+	);
+}
+
 /**
  * Opens (and when missing creates) the store at `path`. An empty file is a valid empty
  * database. A file written by a newer format is left untouched; a file that is not a
@@ -232,8 +253,10 @@ export async function openStore(
 			immediate(handle, () => {
 				handle.prepare("DELETE FROM drafts WHERE created_at < ?").run(cutoff);
 			});
-		} catch {
-			// the prune is skipped
+		} catch (error) {
+			// only a store that cannot be written now is skipped; any other error (a missing
+			// table or column) means this is not the client's store, and the outer catch says so
+			if (!isPruneSkippable(error)) throw error;
 		}
 		return { ok: true, value: makeStore(handle) };
 	} catch {
