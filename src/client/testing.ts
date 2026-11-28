@@ -24,6 +24,8 @@ export type TestSeamOptions = {
 	git?: Seam["git"];
 	/** The text standard input holds; empty when omitted. */
 	stdin?: string;
+	/** A standard input that never ends: `readStdin` returns `"timeout"` at once (a test never waits for the deadline). */
+	stdinNeverEnds?: boolean;
 	interactive?: boolean;
 	hostName?: string;
 	userName?: string;
@@ -33,6 +35,8 @@ export type TestSeamOptions = {
 export type TestSeam = Seam & {
 	setInteractive(value: boolean): void;
 	setStdin(text: string): void;
+	/** Makes the standard input one that never ends; `setStdin` makes it end again. */
+	setStdinNeverEnds(): void;
 	setNow(ms: number): void;
 };
 
@@ -51,6 +55,7 @@ function countingHex(): (bytes: number) => string {
 export function testSeam(dir: string, options: TestSeamOptions = {}): TestSeam {
 	let interactive = options.interactive ?? false;
 	let stdin = options.stdin ?? "";
+	let neverEnds = options.stdinNeverEnds ?? false;
 	let now = TEST_NOW;
 	const homeDir = options.homeDir ?? `${dir}/home`;
 	return {
@@ -60,6 +65,7 @@ export function testSeam(dir: string, options: TestSeamOptions = {}): TestSeam {
 		cwd: () => options.cwd ?? dir,
 		isInteractive: () => interactive,
 		async readStdin(maxBytes) {
+			if (neverEnds) return "timeout";
 			return new TextEncoder().encode(stdin).byteLength > maxBytes
 				? "too-long"
 				: { text: stdin };
@@ -84,6 +90,10 @@ export function testSeam(dir: string, options: TestSeamOptions = {}): TestSeam {
 		},
 		setStdin(text) {
 			stdin = text;
+			neverEnds = false;
+		},
+		setStdinNeverEnds() {
+			neverEnds = true;
 		},
 		setNow(ms) {
 			now = ms;

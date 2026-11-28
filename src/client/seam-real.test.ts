@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { realFs, realGit } from "./seam-real.ts";
+import { makeReadStdin, realFs, realGit } from "./seam-real.ts";
 
 let root = "";
 beforeAll(() => {
@@ -250,6 +250,126 @@ describe("realFs.entryExists", () => {
 			realFs.entryExists(`${root}/bad${String.fromCharCode(0)}name`),
 		).rejects.toThrow();
 	});
+});
+
+describe("makeReadStdin", () => {
+	const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+
+	/** A stream that yields `chunks` and then never ends; `cancelled()` says whether it was cancelled. */
+	function neverEnding(chunks: string[]): {
+		stream: () => ReadableStream<Uint8Array>;
+		cancelled: () => boolean;
+	} {
+		let cancelled = false;
+		let sent = 0;
+		return {
+			stream: () =>
+				new ReadableStream<Uint8Array>({
+					pull(controller) {
+						const chunk = chunks[sent];
+						if (chunk !== undefined) {
+							sent += 1;
+							controller.enqueue(bytes(chunk));
+							return undefined;
+						}
+						return new Promise<void>(() => undefined);
+					},
+					cancel() {
+						cancelled = true;
+					},
+				}),
+			cancelled: () => cancelled,
+		};
+	}
+
+	test("a stream that yields nothing and never ends is a timeout after the deadline, and is cancelled", async () => {
+		const source = neverEnding([]);
+		const started = performance.now();
+		const result = await makeReadStdin(source.stream, 200)(100);
+		const waited = performance.now() - started;
+		expect<unknown>(result).toBe("timeout");
+		expect<unknown>(waited).toBeGreaterThanOrEqual(150);
+		expect<unknown>(waited).toBeLessThan(2000);
+		expect<unknown>(source.cancelled()).toBe(true);
+	}, 5000);
+
+	test("a stream that yields some text and then never ends is a timeout, never the partial text", async () => {
+		const source = neverEnding(["partial text"]);
+		const result = await makeReadStdin(source.stream, 200)(100);
+		expect<unknown>(result).toBe("timeout");
+		expect<unknown>(source.cancelled()).toBe(true);
+	}, 5000);
+
+	test("a stream that ends before the deadline is its text", async () => {
+		const stream = () =>
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(bytes("hello "));
+					controller.enqueue(bytes("world"));
+					controller.close();
+				},
+			});
+		expect<unknown>(await makeReadStdin(stream, 5000)(100)).toEqual({
+			text: "hello world",
+		});
+	});
+
+	test("an empty stream that ends is the empty text", async () => {
+		const stream = () =>
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				},
+			});
+		expect<unknown>(await makeReadStdin(stream, 5000)(100)).toEqual({
+			text: "",
+		});
+	});
+
+	test("a stream over the cap is too-long, not a timeout", async () => {
+		const source = neverEnding(["0123456789"]);
+		expect<unknown>(await makeReadStdin(source.stream, 5000)(4)).toBe(
+			"too-long",
+		);
+	}, 10000);
+
+	const spawnable = spawnSync(process.execPath, ["--version"]).status === 0;
+	if (!spawnable)
+		console.log("SKIPPED: the end-to-end read test, no bun to spawn");
+	(spawnable ? test : test.skip)(
+		"a real standard input held open and never closed: the process prints timeout and exits on its own",
+		async () => {
+			const script = `
+				import { makeReadStdin } from ${JSON.stringify(path.resolve(import.meta.dir, "seam-real.ts"))};
+				const result = await makeReadStdin(() => Bun.stdin.stream(), 300)(100);
+				console.log(result === "timeout" ? "timeout" : "other");
+			`;
+			const file = path.join(root, "read-stdin-probe.ts");
+			fs.writeFileSync(file, script);
+			const child = Bun.spawn([process.execPath, "run", file], {
+				stdin: "pipe", // an open pipe the test never closes
+				stdout: "pipe",
+				stderr: "ignore",
+			});
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				const outcome = await Promise.race([
+					child.exited.then(() => "exited"),
+					new Promise<string>((resolve) => {
+						timer = setTimeout(() => resolve("hung"), 8000);
+					}),
+				]);
+				expect<unknown>(outcome).toBe("exited");
+				expect<unknown>((await new Response(child.stdout).text()).trim()).toBe(
+					"timeout",
+				);
+			} finally {
+				clearTimeout(timer);
+				child.kill();
+			}
+		},
+		15000,
+	);
 });
 
 function fakeGit(name: string, script: string): string {

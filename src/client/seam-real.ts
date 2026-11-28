@@ -26,22 +26,36 @@ async function readCapped(
 	stream: ReadableStream<Uint8Array>,
 	cap: number,
 ): Promise<Uint8Array | "too-long"> {
-	const reader = stream.getReader();
-	const chunks: Uint8Array[] = [];
-	let total = 0;
+	const reader = defaultReader(stream);
 	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			total += value.byteLength;
-			if (total > cap) {
-				await reader.cancel().catch(() => undefined);
-				return "too-long";
-			}
-			chunks.push(value);
-		}
+		return await readCappedFrom(reader, cap);
 	} finally {
 		reader.releaseLock();
+	}
+}
+
+/** The reader `ReadableStream.getReader()` returns. */
+type ByteReader = ReturnType<typeof defaultReader>;
+
+const defaultReader = (stream: ReadableStream<Uint8Array>) =>
+	stream.getReader();
+
+/** The read loop of `readCapped`, on a reader the caller owns (and may cancel to end a pending read). */
+async function readCappedFrom(
+	reader: ByteReader,
+	cap: number,
+): Promise<Uint8Array | "too-long"> {
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.byteLength;
+		if (total > cap) {
+			await reader.cancel().catch(() => undefined);
+			return "too-long";
+		}
+		chunks.push(value);
 	}
 	const out = new Uint8Array(total);
 	let offset = 0;
@@ -54,6 +68,43 @@ async function readCapped(
 
 const decode = (bytes: Uint8Array): string =>
 	new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+
+/**
+ * `Seam["readStdin"]` over `stream()`: the whole read has `deadlineMs` in total, counted from
+ * the start (not idle time). When the deadline passes first the reader is cancelled, so no
+ * stream is left pending and the process can exit, and the result is `"timeout"`: whatever
+ * was read so far is discarded.
+ */
+export function makeReadStdin(
+	stream: () => ReadableStream<Uint8Array>,
+	deadlineMs: number,
+): Seam["readStdin"] {
+	return async (maxBytes) => {
+		const reader = defaultReader(stream());
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<"timeout">((resolve) => {
+			timer = setTimeout(() => resolve("timeout"), deadlineMs);
+		});
+		const work = readCappedFrom(reader, maxBytes);
+		try {
+			const bytes = await Promise.race([work, deadline]);
+			if (bytes === "timeout") {
+				// the cancel ends the pending read, so `work` settles
+				await reader.cancel().catch(() => undefined);
+				await work.catch(() => undefined);
+				return "timeout";
+			}
+			return bytes === "too-long" ? "too-long" : { text: decode(bytes) };
+		} finally {
+			clearTimeout(timer);
+			try {
+				reader.releaseLock();
+			} catch {
+				// a read that is still pending keeps the lock; the stream is cancelled anyway
+			}
+		}
+	};
+}
 
 export const realFs: Seam["fs"] = {
 	async readText(file, maxBytes) {
@@ -228,10 +279,7 @@ export function realSeam(): Seam {
 		cwd: () => process.cwd(),
 		isInteractive: () =>
 			Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY),
-		async readStdin(maxBytes) {
-			const bytes = await readCapped(Bun.stdin.stream(), maxBytes);
-			return bytes === "too-long" ? "too-long" : { text: decode(bytes) };
-		},
+		readStdin: makeReadStdin(() => Bun.stdin.stream(), LIMITS.stdinReadMs),
 		fs: realFs,
 		os: {
 			homeDir: () => os.homedir(),

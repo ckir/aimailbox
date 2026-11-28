@@ -60,6 +60,17 @@ describe("testSeam", () => {
 		}
 	});
 
+	test("stdinNeverEnds and setStdinNeverEnds make readStdin return timeout at once", async () => {
+		const seam = testSeam("/t", { stdinNeverEnds: true });
+		expect<unknown>(await seam.readStdin(10)).toBe("timeout");
+		const other = testSeam("/t", { stdin: "hello" });
+		expect<unknown>(await other.readStdin(10)).toEqual({ text: "hello" });
+		other.setStdinNeverEnds();
+		expect<unknown>(await other.readStdin(10)).toBe("timeout");
+		other.setStdin("again");
+		expect<unknown>(await other.readStdin(10)).toEqual({ text: "again" });
+	});
+
 	test("setStdin makes readStdin return the text, or too-long over the cap", async () => {
 		const seam = testSeam("/t");
 		expect<unknown>(await seam.readStdin(10)).toEqual({ text: "" });

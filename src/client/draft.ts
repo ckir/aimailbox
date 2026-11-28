@@ -173,9 +173,11 @@ async function readInput(seam: Seam, file: string | undefined): Promise<Input> {
 		return { ok: false, result: fail(DRAFT_FIELDS_TEXT, 2) };
 	}
 	const stdin = await seam.readStdin(LIMITS.draftInputBytes);
-	return stdin === "too-long"
-		? { ok: false, result: tooLong }
-		: { ok: true, text: stdin.text };
+	if (stdin === "too-long") return { ok: false, result: tooLong };
+	// standard input that never ended is no input: the same refusal as an empty one (R27)
+	if (stdin === "timeout")
+		return { ok: false, result: fail(DRAFT_FIELDS_TEXT, 2) };
+	return { ok: true, text: stdin.text };
 }
 
 export async function runDraft(

@@ -13,7 +13,13 @@ export type Seam = {
 	cwd(): string;
 	/** True when standard input and standard output are both terminals. */
 	isInteractive(): boolean;
-	readStdin(maxBytes: number): Promise<{ text: string } | "too-long">;
+	/**
+	 * The text standard input holds once it ends; `"too-long"` over `maxBytes`; `"timeout"` when
+	 * it did not end within the read deadline (any partial text is discarded).
+	 */
+	readStdin(
+		maxBytes: number,
+	): Promise<{ text: string } | "too-long" | "timeout">;
 	fs: {
 		/**
 		 * The text of a regular file; `undefined` when it is missing, `"too-long"` over the cap.

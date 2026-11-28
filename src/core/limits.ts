@@ -37,5 +37,6 @@ export const LIMITS = {
 	draftKeepMs: 86400000, // [PROPOSED, UNMEASURED] how long a fixed draft waits for its send (24 hours)
 	draftInputBytes: 16384, // [PROPOSED, UNMEASURED] largest draft JSON the client reads from standard input or a file
 	policyFileBytes: 65536, // [PROPOSED, UNMEASURED] largest policy file the client reads; a larger file is refused
+	stdinReadMs: 30000, // [PROPOSED, UNMEASURED] total time the client waits for standard input to end before it gives up on it
 	storeBusyMs: 5000, // [PROPOSED, UNMEASURED] how long a store call waits for a lock held by another process
 } as const;

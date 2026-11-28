@@ -354,6 +354,26 @@ describe("--file", () => {
 		expect<unknown>(fromFile.exit).toBe(0);
 	});
 
+	test("a standard input that never ends is the fields text, exit 2, nothing stored (R27)", async () => {
+		const env = await setup();
+		env.seam.setStdinNeverEnds();
+		const result = await runDraft(env.seam, env.store, {
+			box: BOX,
+			kind: "problem",
+			redact: false,
+		});
+		expect<unknown>(result).toEqual({ text: FIELDS_TEXT, exit: 2 });
+		nothingStored(env);
+		const viaFile = await runDraft(env.seam, env.store, {
+			box: BOX,
+			kind: "problem",
+			file: "-",
+			redact: false,
+		});
+		expect<unknown>(viaFile).toEqual({ text: FIELDS_TEXT, exit: 2 });
+		nothingStored(env);
+	});
+
 	test("--file - reads standard input", async () => {
 		const env = await setup();
 		const result = await run(env, PROBLEM, { file: "-" });
