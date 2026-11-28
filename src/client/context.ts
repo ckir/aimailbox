@@ -165,8 +165,42 @@ async function privatePackageNames(
 	return unique([js, rust].filter((name) => name !== undefined));
 }
 
+/**
+ * The nearest of `start` and its ancestors that holds a `.git` entry (a directory, or a file
+ * in a worktree), as the path is built from `start`; undefined when none does. A probe that
+ * throws counts as not found, and the walk goes on.
+ */
+async function nearestWorkingTree(
+	seam: Seam,
+	start: string,
+): Promise<string | undefined> {
+	let dir = start;
+	for (;;) {
+		const base = dir.replace(/\/+$/, "");
+		let found = false;
+		try {
+			found = await seam.fs.exists(`${base}/.git`);
+		} catch {
+			found = false;
+		}
+		if (found) return dir;
+		// a relative path has no ancestors to look at
+		if (base === "" || !base.startsWith("/")) return undefined;
+		const cut = base.lastIndexOf("/");
+		dir = cut === 0 ? "/" : base.slice(0, cut);
+	}
+}
+
+/** The facts for a call from `seam.cwd()`. */
 export async function workspaceFacts(seam: Seam): Promise<Workspace> {
-	const givenCallDir = seam.cwd();
+	return factsFor(seam, seam.cwd());
+}
+
+/** The facts for a call from `givenCallDir`; git runs there. */
+export async function factsFor(
+	seam: Seam,
+	givenCallDir: string,
+): Promise<Workspace> {
 	const callDir = await resolveOrGiven(seam, givenCallDir);
 	const home = seam.os.homeDir();
 	const homeDir = home === "" ? "" : await resolveOrGiven(seam, home);
@@ -189,9 +223,18 @@ export async function workspaceFacts(seam: Seam): Promise<Workspace> {
 	const top = await runGit(seam, ARGS.topLevel, callDir);
 	const printed = top.stdout.replace(/\r?\n$/, "");
 	if (!top.ok || printed === "") {
+		// git failing (absent, timed out, refused) must not hide the top of the working tree:
+		// a veto there still counts from a subdirectory, so the nearest `.git` entry stands in
+		// for git's top level. Remotes and branches stay empty: only git can tell them. The
+		// private package names need no git and are read from that workspace directory.
+		const found = await nearestWorkingTree(seam, callDir);
+		const workspaceDir =
+			found === undefined ? callDir : await resolveOrGiven(seam, found);
 		return {
 			...base,
-			privatePackages: await privatePackageNames(seam, callDir),
+			workspaceDir,
+			givenWorkspaceDir: found ?? givenCallDir,
+			privatePackages: await privatePackageNames(seam, workspaceDir),
 		};
 	}
 	const workspaceDir = await resolveOrGiven(seam, printed);

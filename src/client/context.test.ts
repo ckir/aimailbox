@@ -9,6 +9,7 @@ import {
 	type Workspace,
 	workspaceFacts,
 } from "./context.ts";
+import { isVetoed } from "./policy-file.ts";
 import type { Seam } from "./seam.ts";
 import { testSeam } from "./testing.ts";
 
@@ -227,6 +228,130 @@ describe("workspaceFacts: the working tree", () => {
 			ARGS.current,
 		]);
 		expect<unknown>(calls.slice(1).every((call) => call.cwd === dir)).toBe(
+			true,
+		);
+	});
+});
+
+describe("workspaceFacts: git failing, the working tree is found by its .git entry", () => {
+	function nested(): { top: string; sub: string } {
+		const top = freshDir("walk");
+		const sub = path.join(top, "sub", "deep");
+		fs.mkdirSync(sub, { recursive: true });
+		return { top, sub };
+	}
+
+	test("a .git directory in an ancestor makes that ancestor the workspace", async () => {
+		const { top, sub } = nested();
+		fs.mkdirSync(path.join(top, ".git"));
+		const ws = await workspaceFacts(
+			testSeam(root, { cwd: sub, git: failingGit }),
+		);
+		expect<unknown>(ws.workspaceDir).toBe(top);
+		expect<unknown>(ws.givenWorkspaceDir).toBe(top);
+		expect<unknown>(ws.callDir).toBe(sub);
+		expect<unknown>(ws.givenCallDir).toBe(sub);
+		// without git there are no remotes and no branches
+		expect<unknown>(ws.remotes).toEqual([]);
+		expect<unknown>(ws.rawRemotes).toEqual([]);
+		expect<unknown>(ws.branches).toEqual([]);
+	});
+
+	test("a .git file (a worktree) counts too", async () => {
+		const { top, sub } = nested();
+		fs.writeFileSync(
+			path.join(top, ".git"),
+			"gitdir: /elsewhere/.git/worktrees/x\n",
+		);
+		const ws = await workspaceFacts(
+			testSeam(root, { cwd: sub, git: failingGit }),
+		);
+		expect<unknown>(ws.workspaceDir).toBe(top);
+	});
+
+	test("the nearest ancestor wins", async () => {
+		const { top, sub } = nested();
+		fs.mkdirSync(path.join(top, ".git"));
+		fs.mkdirSync(path.join(top, "sub", ".git"));
+		const ws = await workspaceFacts(
+			testSeam(root, { cwd: sub, git: failingGit }),
+		);
+		expect<unknown>(ws.workspaceDir).toBe(path.join(top, "sub"));
+	});
+
+	test("the call directory itself holding .git is the workspace", async () => {
+		const { sub } = nested();
+		fs.mkdirSync(path.join(sub, ".git"));
+		const ws = await workspaceFacts(
+			testSeam(root, { cwd: sub, git: failingGit }),
+		);
+		expect<unknown>(ws.workspaceDir).toBe(sub);
+	});
+
+	test("no .git anywhere keeps the call directory", async () => {
+		const { sub } = nested();
+		const ws = await workspaceFacts(
+			testSeam(root, { cwd: sub, git: failingGit }),
+		);
+		expect<unknown>(ws.workspaceDir).toBe(sub);
+		expect<unknown>(ws.givenWorkspaceDir).toBe(sub);
+	});
+
+	test("an ancestor reached through a symbolic link is resolved; the given form is the path as built", async () => {
+		const { top, sub } = nested();
+		fs.mkdirSync(path.join(top, ".git"));
+		const link = path.join(freshDir("walk-links"), "top");
+		fs.symlinkSync(top, link);
+		const linkedSub = path.join(link, "sub", "deep");
+		// the call directory is resolved first, so the walk runs over the real path
+		const ws = await workspaceFacts(
+			testSeam(root, { cwd: linkedSub, git: failingGit }),
+		);
+		expect<unknown>(ws.callDir).toBe(sub);
+		expect<unknown>(ws.workspaceDir).toBe(top);
+		expect<unknown>(ws.givenWorkspaceDir).toBe(top);
+	});
+
+	test("a probe that throws does not crash and does not match", async () => {
+		const { top, sub } = nested();
+		fs.mkdirSync(path.join(top, ".git"));
+		fs.mkdirSync(path.join(sub, ".git"));
+		const inner = testSeam(root, { cwd: sub, git: failingGit });
+		const probed: string[] = [];
+		const seam: Seam = {
+			...inner,
+			fs: {
+				...inner.fs,
+				async exists(file) {
+					probed.push(file);
+					if (file === path.join(sub, ".git")) throw new Error("EACCES");
+					return inner.fs.exists(file);
+				},
+			},
+		};
+		const ws = await workspaceFacts(seam);
+		expect<unknown>(probed.includes(path.join(sub, ".git"))).toBe(true);
+		expect<unknown>(ws.workspaceDir).toBe(top);
+
+		const throwing: Seam = {
+			...inner,
+			fs: {
+				...inner.fs,
+				async exists() {
+					throw new Error("EIO");
+				},
+			},
+		};
+		const none = await workspaceFacts(throwing);
+		expect<unknown>(none.workspaceDir).toBe(sub);
+	});
+
+	test("isVetoed sees a veto at the top of the working tree from a subdirectory", async () => {
+		const { top, sub } = nested();
+		fs.mkdirSync(path.join(top, ".git"));
+		fs.writeFileSync(path.join(top, ".aimailbox-veto"), "");
+		const seam = testSeam(root, { cwd: sub, git: failingGit });
+		expect<unknown>(await isVetoed(seam, await workspaceFacts(seam))).toBe(
 			true,
 		);
 	});

@@ -731,6 +731,23 @@ describe("veto", () => {
 		expect<unknown>(env.store.counts().drafts).toBe(0);
 	});
 
+	test("git failing: a veto at the top of the working tree is seen from a subdirectory", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		fs.mkdirSync(path.join(work, ".git"));
+		fs.writeFileSync(path.join(work, ".aimailbox-veto"), "");
+		const sub = path.join(work, "sub", "deep");
+		fs.mkdirSync(sub, { recursive: true });
+		const seam = env.at(sub);
+		const id = await draftOn(env, seam);
+		expect<unknown>(await runSend(seam, env.store, id)).toEqual({
+			text: vetoText(),
+			exit: 1,
+		});
+		expectNote(env, 1, "local-only", "veto");
+		expect<unknown>(noteRow(env, 1)?.workspaceDir).toBe(work);
+	});
+
 	test("a veto that is a directory counts too", async () => {
 		const env = await setup();
 		writePolicy(policy("allow"));
