@@ -193,7 +193,8 @@ async function nearestWorkingTree(
 			found = false;
 		}
 		if (found) return dir;
-		// a relative path has no ancestors to look at
+		// the walk ends after the root: `/` trims to an empty base, which has no parent to cut
+		// to; a relative path has no ancestors to look at
 		if (base === "" || !base.startsWith("/")) return undefined;
 		const cut = base.lastIndexOf("/");
 		dir = cut === 0 ? "/" : base.slice(0, cut);

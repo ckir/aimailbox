@@ -1368,4 +1368,72 @@ describe("an origin with a remote that cannot be compared (capstone AB-1)", () =
 		});
 		expect<unknown>(hidden.text.includes("local only: veto")).toBe(false);
 	});
+
+	test("a veto note stays hidden from a repository whose only remote cannot be compared, and shows from its origin", async () => {
+		const env = await openEnv();
+		makeRepo(path.join(root, "upstream-checkout"));
+		writePolicy(rules());
+		fs.writeFileSync(path.join(work, ".aimailbox-veto"), "");
+		const id = await draftOn(env);
+		await runSend(realSeam(other), env.store, id);
+		expectNote(env, 1, "local-only", "veto");
+		expect<unknown>(noteRow(env, 1)?.remotes).toEqual([
+			REPO_CANONICAL,
+			PLACEHOLDER,
+		]);
+		const stranger = env.at(other, {
+			git: scriptedGit({
+				"rev-parse": `${other}\n`,
+				config: `remote.up.url ${path.join(root, "another-checkout")}\n`,
+			}),
+		});
+		const hidden = await runLookup(stranger, env.store, {
+			target: BOX,
+			group: 1,
+		});
+		expect<unknown>(hidden.text.includes("local only: veto")).toBe(false);
+		const origin = await runLookup(realSeam(work), env.store, {
+			target: BOX,
+			group: 1,
+		});
+		expect<unknown>(origin.text.includes("local only: veto")).toBe(true);
+	});
+});
+
+describe("the problem line names its cause (capstone BA3-1)", () => {
+	const OLD_LINE = (problem: string) =>
+		`the policy file could not be read, so the default (deny) applied: ${problem}`;
+	const NEW_LINE =
+		"a directory could not be resolved, so the default (deny) applied: unresolvable";
+
+	test("a call directory that cannot be resolved names the directory, not the policy file", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		const id = await draftOn(env);
+		const real = env.at(other);
+		const sender: Seam = {
+			...real,
+			fs: {
+				...real.fs,
+				async realPath(p) {
+					if (p === other) throw new Error("permission denied");
+					return real.fs.realPath(p);
+				},
+			},
+		};
+		const result = await runSend(sender, env.store, id);
+		expect<unknown>(result.exit).toBe(1);
+		expect<unknown>(result.text.split("\n")).toContain(NEW_LINE);
+		expect<unknown>(result.text).not.toContain("policy file could not be read");
+		expectNote(env, 1, "pending", "policy");
+	});
+
+	test("a policy file problem keeps the policy-file line", async () => {
+		const env = await setup();
+		writePolicy("{ not json");
+		const id = await draftOn(env);
+		const result = await runSend(env.seam, env.store, id);
+		expect<unknown>(result.text.split("\n")).toContain(OLD_LINE("not-json"));
+		expect<unknown>(result.text).not.toContain("a directory could not");
+	});
 });

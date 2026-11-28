@@ -15,6 +15,11 @@ export type Seam = {
 	isInteractive(): boolean;
 	readStdin(maxBytes: number): Promise<{ text: string } | "too-long">;
 	fs: {
+		/**
+		 * The text of a regular file; `undefined` when it is missing, `"too-long"` over the cap.
+		 * THROWS `Error("not a regular file")` for a directory, FIFO or device. Every caller
+		 * fails closed on the throw.
+		 */
 		readText(
 			path: string,
 			maxBytes: number,

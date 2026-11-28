@@ -20,6 +20,7 @@ export type DraftRow = {
 	bytes: string;
 	workspaceDir: string;
 	callDir: string;
+	/** The origin's canonical remotes plus one UNPARSABLE_REMOTE placeholder per remote git printed that could not be canonicalised. */
 	remotes: string[];
 	createdAt: number;
 };
@@ -34,6 +35,7 @@ export type NoteRow = {
 	provenance: "pre-read";
 	workspaceDir: string;
 	callDir: string;
+	/** The origin's canonical remotes plus one UNPARSABLE_REMOTE placeholder per remote git printed that could not be canonicalised. */
 	remotes: string[];
 	createdAt: number;
 	formatVersion: 1;
@@ -48,6 +50,7 @@ export type Store = {
 	takeDraft(id: string, note: NewNote): NoteRow | undefined;
 	putNote(note: NewNote): NoteRow;
 	deleteDraft(id: string): void;
+	/** How many rows the last list call (`notesForBox` or `boxes`) dropped as invalid; reset on each call. */
 	skipped(): number;
 	getNote(localId: number): NoteRow | undefined;
 	notesForBox(box: string): NoteRow[];
@@ -208,9 +211,9 @@ export function isPruneSkippable(error: unknown): boolean {
 /**
  * Opens (and when missing creates) the store at `path`. An empty file is a valid empty
  * database. A file written by a newer format is left untouched; a file that is not a
- * database is `unreadable`. The prune of old drafts is best-effort: when it cannot run (the
- * store is read-only or busy) the store still opens; a store that has to be created still
- * needs write access.
+ * database is `unreadable`. The prune of old drafts is best-effort: when it fails with a
+ * read-only, busy, locked or cannot-open error (see `isPruneSkippable`) the store still
+ * opens; any other error is `unreadable`. A store that has to be created needs write access.
  */
 export async function openStore(
 	path: string,

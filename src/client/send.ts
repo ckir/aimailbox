@@ -156,7 +156,10 @@ async function send(
 	// the bytes `draft` showed are the bytes stored (8.2): anything else is not that draft
 	if (fixedBytes(content) !== draft.bytes) return refuseDamaged();
 
-	// the stricter of the send call and the origin; the origin's stored canonical remotes stand for raw ones
+	// the stricter of the send call and the origin; the origin's stored remotes stand for raw ones:
+	// the canonical remotes plus one UNPARSABLE_REMOTE placeholder for each remote git printed
+	// that could not be canonicalised (canonicalRemote refuses the placeholder, so resolvePolicy's
+	// fail-closed clamp applies)
 	const here = await decide(seam, ws);
 	const originPlace = {
 		callDir: draft.callDir,
@@ -187,12 +190,17 @@ async function send(
 		createdAt: seam.now(),
 		formatVersion: 1,
 	});
+	// "unresolvable" comes from a call or rule directory, not from the policy file
 	const problemLine =
 		decision.problem === undefined
 			? []
-			: [
-					`the policy file could not be read, so the default (deny) applied: ${decision.problem}`,
-				];
+			: decision.problem === "unresolvable"
+				? [
+						`a directory could not be resolved, so the default (deny) applied: ${decision.problem}`,
+					]
+				: [
+						`the policy file could not be read, so the default (deny) applied: ${decision.problem}`,
+					];
 
 	let note: NewNote;
 	let lines: (n: number) => string[];
