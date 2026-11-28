@@ -187,7 +187,9 @@ function readDraft(row: DraftSql): DraftRow | undefined {
 /**
  * Opens (and when missing creates) the store at `path`. An empty file is a valid empty
  * database. A file written by a newer format is left untouched; a file that is not a
- * database is `unreadable`.
+ * database is `unreadable`. The prune of old drafts is best-effort: when it cannot run (the
+ * store is read-only or busy) the store still opens; a store that has to be created still
+ * needs write access.
  */
 export async function openStore(
 	path: string,
@@ -223,9 +225,16 @@ export async function openStore(
 		}
 		const cutoff = seam.now() - LIMITS.draftKeepMs;
 		const handle = db;
-		immediate(handle, () => {
-			handle.prepare("DELETE FROM drafts WHERE created_at < ?").run(cutoff);
-		});
+		// best-effort: a store that cannot be written now (read-only mount, a long write
+		// held by another process) still serves the commands that only read it; the old
+		// drafts go at the next open that can write
+		try {
+			immediate(handle, () => {
+				handle.prepare("DELETE FROM drafts WHERE created_at < ?").run(cutoff);
+			});
+		} catch {
+			// the prune is skipped
+		}
 		return { ok: true, value: makeStore(handle) };
 	} catch {
 		try {

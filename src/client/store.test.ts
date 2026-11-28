@@ -146,6 +146,85 @@ describe("openStore", () => {
 	});
 });
 
+describe("openStore: the prune of old drafts is best-effort (capstone CA-1)", () => {
+	// chmod does not stop root, so these tests have nothing to prove as root
+	const asRoot = process.getuid?.() === 0;
+	const readOnly = asRoot ? test.skip : test;
+	if (asRoot)
+		console.log("skipped: running as root, chmod does not block writes");
+
+	readOnly(
+		"a store file that cannot be written still opens, and the reads work",
+		async () => {
+			const store = await open();
+			const written = store.putNote(note());
+			store.putDraft(draft());
+			fs.chmodSync(dbPath, 0o444);
+			try {
+				const result = await openStore(dbPath, testSeam(dir));
+				if (!result.ok) throw new Error(`openStore: ${result.error}`);
+				expect<unknown>(result.value.counts()).toEqual({
+					pending: 1,
+					localOnly: 0,
+					drafts: 1,
+				});
+				expect<unknown>(result.value.notesForBox("npm/left-pad")).toEqual([
+					written,
+				]);
+			} finally {
+				fs.chmodSync(dbPath, 0o600);
+			}
+		},
+	);
+
+	readOnly(
+		"a store file that cannot be written leaves an old draft in place",
+		async () => {
+			await open();
+			raw((db) => {
+				db.prepare(
+					"INSERT INTO drafts (draft_id, box, kind, bytes, workspace_dir, call_dir, remotes_json, created_at) VALUES ('old', 'npm/a', 'question', 'b', '/w', '/w', '[]', ?)",
+				).run(TEST_NOW - LIMITS.draftKeepMs - 1);
+			});
+			fs.chmodSync(dbPath, 0o444);
+			try {
+				const result = await openStore(dbPath, testSeam(dir));
+				expect<unknown>(result.ok).toBe(true);
+			} finally {
+				fs.chmodSync(dbPath, 0o600);
+			}
+			expect<unknown>(
+				raw((db) => db.query("SELECT draft_id FROM drafts").all()),
+			).toEqual([{ draft_id: "old" }]);
+		},
+	);
+
+	readOnly(
+		"a new store at a location that cannot be written is still unreadable",
+		async () => {
+			fs.mkdirSync(path.join(dir, "locked"), { mode: 0o500 });
+			try {
+				expect<unknown>(
+					await openStore(path.join(dir, "locked", "store.db"), testSeam(dir)),
+				).toEqual({ ok: false, error: "unreadable" });
+			} finally {
+				fs.chmodSync(path.join(dir, "locked"), 0o700);
+			}
+		},
+	);
+
+	test("a writable store still prunes an old draft on open", async () => {
+		await open();
+		raw((db) => {
+			db.prepare(
+				"INSERT INTO drafts (draft_id, box, kind, bytes, workspace_dir, call_dir, remotes_json, created_at) VALUES ('old', 'npm/a', 'question', 'b', '/w', '/w', '[]', ?)",
+			).run(TEST_NOW - LIMITS.draftKeepMs - 1);
+		});
+		const store = await open();
+		expect<unknown>(store.counts().drafts).toBe(0);
+	});
+});
+
 describe("drafts", () => {
 	test("putDraft twice with one id leaves one row with the later time and remotes", async () => {
 		const store = await open();
