@@ -21,7 +21,11 @@ import type { Workspace } from "./context.ts";
 import { policyPath, resolvePath, showPath } from "./paths.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 
-export type PolicyProblem = PolicyError | "too-long" | "not-json";
+export type PolicyProblem =
+	| PolicyError
+	| "too-long"
+	| "not-json"
+	| "unresolvable";
 
 export type Decision = {
 	resolution: Resolution;
@@ -109,7 +113,7 @@ async function load(seam: Seam, file: string | undefined): Promise<Loaded> {
 		};
 	} catch {
 		// a rule that cannot be placed could be the one that denies: the whole file is refused
-		return withProblem("not-json");
+		return withProblem("unresolvable");
 	}
 }
 
@@ -145,11 +149,23 @@ async function decideWith(
 	loaded: Loaded,
 	ws: Place,
 ): Promise<Decision> {
-	let directory = ws.callDir;
+	let directory: string;
 	try {
 		directory = await resolvePath(seam, ws.callDir);
 	} catch {
-		// the given text is not normalised or not absolute at worst, and then matches no rule
+		// a call directory that cannot be placed could sit under a deny rule: no rule is
+		// consulted, and above all not the default mode
+		const resolution: Resolution = {
+			mode: "deny",
+			vetoed: false,
+			unattendedPostRead: false,
+		};
+		return {
+			resolution,
+			permission: policyPermission(resolution, "other"),
+			problem: "unresolvable",
+			directory: ws.callDir,
+		};
 	}
 	const vetoed = await isVetoed(seam, ws);
 	const resolution = resolvePolicy(loaded.policy, {

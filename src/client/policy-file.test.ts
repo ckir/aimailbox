@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { LIMITS } from "../core/limits.ts";
 import type { Resolution } from "../core/policy.ts";
-import { policyPermission } from "../core/policy.ts";
+import { DEFAULT_POLICY, policyPermission } from "../core/policy.ts";
 import type { Decision } from "./policy-file.ts";
 import {
 	allowDirectory,
@@ -291,27 +291,117 @@ describe("loadPolicy and decide", () => {
 		expect<unknown>(shown.text).toContain("problem: not-json");
 	});
 
-	test("a rule directory that cannot be resolved: the policy is refused and deny applies", async () => {
-		const env = setup();
-		writePolicy(env, policyOf([{ directory: env.work, mode: "allow" }]));
-		const scripted: Seam = {
+	/** A seam whose `realPath` throws for the listed paths only. */
+	function throwingRealPath(env: Env, bad: string[]): TestSeam {
+		return {
 			...env.seam,
 			fs: {
 				...env.seam.fs,
-				async realPath() {
-					throw new Error("permission denied");
+				async realPath(p) {
+					if (bad.includes(p)) throw new Error("permission denied");
+					return env.seam.fs.realPath(p);
 				},
 			},
 		};
-		const d = await decide(scripted, place(env.work));
+	}
+
+	test("a rule directory that cannot be resolved: the whole file is refused, default deny, problem unresolvable", async () => {
+		const env = setup();
+		writePolicy(
+			env,
+			policyOf([{ directory: env.work, mode: "allow" }], {
+				defaultMode: "allow",
+			}),
+		);
+		fs.mkdirSync(`${env.dir}/elsewhere`);
+		const scripted = throwingRealPath(env, [env.work]);
+		const loaded = await loadPolicy(scripted);
+		expect<unknown>(loaded.problem).toBe("unresolvable");
+		expect<unknown>(loaded.policy.defaultMode).toBe("deny");
+		expect<unknown>(loaded.policy.rules).toEqual([]);
+		const d = await decide(scripted, place(`${env.dir}/elsewhere`));
+		expect<unknown>(d.resolution.mode).toBe("deny");
 		expect<unknown>(d.permission).toBe("no");
-		expect<unknown>(d.problem).toBeDefined();
+		expect<unknown>(d.problem).toBe("unresolvable");
+		const shown = await showPolicy(scripted, place(`${env.dir}/elsewhere`));
+		expect<unknown>(shown.text).toContain(
+			"(problem: unresolvable; the default applies)",
+		);
 	});
 
-	test("the default policy is never changed by a call", async () => {
+	test("a call directory that cannot be resolved is denied and the default mode is never consulted", async () => {
 		const env = setup();
+		fs.symlinkSync(env.work, `${env.dir}/link`);
+		// the default allows and the real directory is denied: only a fail-open fallback to the
+		// raw call directory would let the call through
+		writePolicy(
+			env,
+			policyOf([{ directory: env.work, mode: "deny" }], {
+				defaultMode: "allow",
+				unattendedPostRead: true,
+			}),
+		);
+		const link = `${env.dir}/link`;
+		const scripted = throwingRealPath(env, [link]);
+		const d = await decide(scripted, place(link));
+		expect<unknown>(d.resolution).toEqual({
+			mode: "deny",
+			vetoed: false,
+			unattendedPostRead: false,
+		});
+		expect<unknown>(d.permission).toBe("no");
+		expect<unknown>(d.problem).toBe("unresolvable");
+		expect<unknown>(d.directory).toBe(link);
+		// the same call with a working file system is denied by the rule, and a directory
+		// the rules do not name gets the default allow: the default is live in this setup
+		const open = `${env.dir}/open`;
+		fs.mkdirSync(open);
+		expect<unknown>((await decide(env.seam, place(open))).resolution.mode).toBe(
+			"allow",
+		);
+		const unresolvable = await decide(
+			throwingRealPath(env, [open]),
+			place(open),
+		);
+		expect<unknown>(unresolvable.resolution.mode).toBe("deny");
+		expect<unknown>(unresolvable.problem).toBe("unresolvable");
+		const shown = await showPolicy(scripted, place(link));
+		expect<unknown>(shown.text).toContain(
+			`this directory ${link}: deny; veto: no`,
+		);
+	});
+
+	test("a readText throw is still not-json, not unresolvable", async () => {
+		const env = setup();
+		writePolicy(env, policyOf([]));
+		const scripted: TestSeam = {
+			...env.seam,
+			fs: {
+				...env.seam.fs,
+				async readText() {
+					throw new Error("not a regular file");
+				},
+			},
+		};
+		expect<unknown>((await loadPolicy(scripted)).problem).toBe("not-json");
+		expect<unknown>((await decide(scripted, place(env.work))).problem).toBe(
+			"not-json",
+		);
+	});
+
+	test("the shared default policy is unchanged and frozen after a load, a decide and an allowDirectory call", async () => {
+		const env = setup();
+		const before = JSON.stringify(DEFAULT_POLICY);
 		const loaded = await loadPolicy(env.seam);
-		expect<unknown>(Object.isFrozen(loaded.policy)).toBe(true);
+		expect<unknown>(loaded.policy).toBe(DEFAULT_POLICY);
+		await decide(env.seam, place(env.work));
+		env.seam.setInteractive(true);
+		const r = await allowDirectory(env.seam, env.work);
+		expect<unknown>(r.exit).toBe(0);
+		expect<unknown>(JSON.stringify(DEFAULT_POLICY)).toBe(before);
+		expect<unknown>(Object.isFrozen(DEFAULT_POLICY)).toBe(true);
+		expect<unknown>(Object.isFrozen(DEFAULT_POLICY.rules)).toBe(true);
+		expect<unknown>(DEFAULT_POLICY.rules).toEqual([]);
 	});
 });
 
