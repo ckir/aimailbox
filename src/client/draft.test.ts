@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { LIMITS } from "../core/limits.ts";
 import type { NoteContent } from "../core/note.ts";
-import { TEXT_FIELD_ORDER } from "../core/note.ts";
+import { prepareDraft, TEXT_FIELD_ORDER } from "../core/note.ts";
 import { canonicalRemote } from "../core/policy.ts";
 import { fakeSecret } from "../core/secret-fixtures.ts";
 import { runDraft } from "./draft.ts";
@@ -876,6 +876,170 @@ describe("a secret", () => {
 			expect<unknown>(result.exit).toBe(1);
 		}
 		nothingStored(env);
+	});
+});
+
+describe("the version field is passed through both scans (12.1)", () => {
+	const KINDS = [
+		"aws-access-key-id",
+		"github-token",
+		"slack-token",
+		"npm-token",
+		"api-key-prefix",
+		"jwt",
+		"private-key-block",
+	];
+	const refusedText = (kind: string): string =>
+		[
+			`refused: the draft contains a secret (rule: ${kind}). Nothing was saved and nothing was sent.`,
+			"remove it and draft again; if it is a real credential, rotate it.",
+		].join("\n");
+
+	test("a secret of every kind that fits the version charset is refused; one that does not is bad-version", async () => {
+		const reachedScan: string[] = [];
+		const env = await setup();
+		for (const kind of KINDS) {
+			const secret = fakeSecret(kind);
+			const input = { ...PROBLEM, version: secret };
+			const fits = prepareDraft({
+				formatVersion: 1,
+				kind: "problem",
+				...input,
+			}).ok;
+			const result = await run(env, input);
+			if (fits) {
+				reachedScan.push(kind);
+				expect<unknown>(result).toEqual({ text: refusedText(kind), exit: 1 });
+			} else {
+				expect<unknown>(result).toEqual({
+					text: "invalid draft: bad-version",
+					exit: 2,
+				});
+			}
+			expect<unknown>(result.text).not.toContain(secret);
+			nothingStored(env);
+			expect<unknown>(env.store.boxes()).toEqual([]);
+		}
+		// the loop cannot pass without the scanner seeing a version: these fit the charset
+		expect<unknown>(reachedScan).toEqual([
+			"aws-access-key-id",
+			"github-token",
+			"slack-token",
+			"npm-token",
+			"api-key-prefix",
+		]);
+	});
+
+	test("with --redact a secret in the version is refused too", async () => {
+		const env = await setup();
+		const result = await run(
+			env,
+			{ ...PROBLEM, version: fakeSecret("github-token") },
+			{ redact: true },
+		);
+		expect<unknown>(result).toEqual({
+			text: refusedText("github-token"),
+			exit: 1,
+		});
+		nothingStored(env);
+	});
+
+	test("ordinary versions draft fine and the version is in the bytes", async () => {
+		const commit = Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) =>
+			b.toString(16).padStart(2, "0"),
+		).join("");
+		for (const version of [
+			"1.2.3+build.5",
+			"1.0.0-rc.1",
+			commit,
+			"2:1.2.3-4ubuntu1",
+		]) {
+			const env = await setup();
+			const input = { ...PROBLEM, version };
+			const result = await run(env, input);
+			const bytes = fixedBytes(contentOf(input));
+			const id = draftId(BOX, bytes, work, work);
+			expect<unknown>(result).toEqual({ text: cleanText(id, bytes), exit: 0 });
+			expect<unknown>(env.store.getDraft(id, TEST_NOW)?.bytes).toBe(bytes);
+		}
+	});
+
+	const SAVED_AS_WRITTEN = (kind: string, n = 1): string =>
+		[
+			`held back: this draft names local context that cannot be redacted (${kind}).`,
+			`saved on this machine only, as L${n} (local only: context). It is shown only for lookups made from this workspace and can never be published as it is.`,
+			"to share the idea, draft it again without that text.",
+		].join("\n");
+
+	test("a version equal to a local non-default branch is context, saved as written", async () => {
+		const env = await setup({
+			git: scriptedGit({
+				"rev-parse": `${work}\n`,
+				"for-each-ref": "main\nfeature-x\n",
+			}),
+		});
+		for (const [n, redact] of [
+			[1, false],
+			[2, true],
+		] as const) {
+			const input = { ...PROBLEM, version: "feature-x" };
+			const result = await run(env, input, { redact });
+			expect<unknown>(result).toEqual({
+				text: SAVED_AS_WRITTEN("branch", n),
+				exit: 1,
+			});
+			const saved = env.store.getNote(n);
+			expect<unknown>(saved?.status).toBe("local-only");
+			expect<unknown>(saved?.reason).toBe("context");
+			expect<unknown>(saved?.bytes).toBe(fixedBytes(contentOf(input)));
+			expect<unknown>(env.store.counts().drafts).toBe(0);
+		}
+	});
+
+	test("a version equal to a private package name is context, saved as written", async () => {
+		fs.writeFileSync(
+			path.join(work, "package.json"),
+			JSON.stringify({ name: "acme-internal", private: true }),
+		);
+		const env = await setup({
+			git: scriptedGit({ "rev-parse": `${work}\n` }),
+		});
+		const input = { ...PROBLEM, version: "acme-internal" };
+		const result = await run(env, input);
+		expect<unknown>(result).toEqual({
+			text: SAVED_AS_WRITTEN("private-package"),
+			exit: 1,
+		});
+		expect<unknown>(env.store.getNote(1)?.bytes).toBe(
+			fixedBytes(contentOf(input)),
+		);
+	});
+
+	test("a finding with a fix in the version is never fixed: saved as written, with or without --redact", async () => {
+		// a home directory that is not a path is matched as it is, and its fix fits the charset
+		const seam = testSeam(root, {
+			cwd: work,
+			homeDir: "buildhome",
+			git: failingGit,
+		});
+		const opened = await openStore(path.join(root, "data", "store.db"), seam);
+		if (!opened.ok) throw new Error(`openStore: ${opened.error}`);
+		const env = { seam, store: opened.value };
+		for (const [n, redact] of [
+			[1, false],
+			[2, true],
+		] as const) {
+			const input = { ...PROBLEM, version: "1.0.0+buildhome" };
+			const result = await run(env, input, { redact });
+			expect<unknown>(result).toEqual({
+				text: SAVED_AS_WRITTEN("home-dir", n),
+				exit: 1,
+			});
+			expect<unknown>(env.store.getNote(n)?.bytes).toBe(
+				fixedBytes(contentOf(input)),
+			);
+			expect<unknown>(env.store.counts().drafts).toBe(0);
+		}
 	});
 });
 

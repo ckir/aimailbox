@@ -4,6 +4,28 @@
 // whatever order its keys arrived in.
 
 import type { NoteContent } from "../core/note.ts";
+import { TEXT_FIELD_ORDER } from "../core/note.ts";
+
+/** A field both scans read: a text field of `TEXT_FIELD_ORDER`, or the optional `version`. */
+export type ScannedField = {
+	name: (typeof TEXT_FIELD_ORDER)[number] | "version";
+	text: string;
+};
+
+/**
+ * The fields both scans read (12.1: the optional version is "passed through both scans"): the
+ * present text fields in `TEXT_FIELD_ORDER`, then `version` when present. Only string values
+ * count; `draft` and `send` both use this one list, so neither scan can miss a field.
+ */
+export function scannedFields(content: object): ScannedField[] {
+	const source = content as Record<string, unknown>;
+	const out: ScannedField[] = [];
+	for (const name of [...TEXT_FIELD_ORDER, "version"] as const) {
+		const value = Object.hasOwn(source, name) ? source[name] : undefined;
+		if (typeof value === "string") out.push({ name, text: value });
+	}
+	return out;
+}
 
 /** The key order of the fixed bytes; `parentNoteNumber` comes last. */
 const KEY_ORDER = [

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { NoteContent } from "../core/note.ts";
 import { prepareDraft } from "../core/note.ts";
-import { draftId, fixedBytes } from "./fixed.ts";
+import { draftId, fixedBytes, scannedFields } from "./fixed.ts";
 
 const problem: NoteContent = {
 	formatVersion: 1,
@@ -168,5 +168,32 @@ describe("draftId", () => {
 		expect<unknown>(
 			draftId("npm/left-pad", bytes, "/work/a/sub", "/work/b"),
 		).not.toBe(base);
+	});
+});
+
+describe("scannedFields", () => {
+	test("the present text fields in TEXT_FIELD_ORDER, then the version", () => {
+		expect<unknown>(scannedFields(problem)).toEqual([
+			{ name: "summary", text: "rtk cuts output after 64 KiB" },
+			{ name: "failureSignature", text: "truncated at 65536" },
+			{ name: "whatWasDone", text: "ran rtk on a large file" },
+			{ name: "whatHappened", text: "the output stopped at 64 KiB" },
+			{ name: "whatWasExpected", text: "the whole output" },
+			{ name: "workaround", text: "read the file directly" },
+			{ name: "freeText", text: "seen twice" },
+			{ name: "version", text: "1.2.1" },
+		]);
+	});
+
+	test("absent, undefined and non-string values are left out", () => {
+		expect<unknown>(
+			scannedFields({
+				formatVersion: 1,
+				kind: "question",
+				summary: "s",
+				freeText: undefined,
+				version: 3,
+			}),
+		).toEqual([{ name: "summary", text: "s" }]);
 	});
 });

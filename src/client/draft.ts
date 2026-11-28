@@ -8,12 +8,7 @@
 import { canonicalise } from "../core/address.ts";
 import { LIMITS } from "../core/limits.ts";
 import type { NoteContent } from "../core/note.ts";
-import {
-	cleanText,
-	isPlainObject,
-	prepareDraft,
-	TEXT_FIELD_ORDER,
-} from "../core/note.ts";
+import { cleanText, isPlainObject, prepareDraft } from "../core/note.ts";
 import type { ContextFinding } from "../core/scanner.ts";
 import {
 	applyFixes,
@@ -23,13 +18,18 @@ import {
 } from "../core/scanner.ts";
 import { stripForbidden } from "../core/text.ts";
 import { scanContext, type Workspace, workspaceFacts } from "./context.ts";
-import { draftId, fixedBytes } from "./fixed.ts";
+import {
+	draftId,
+	fixedBytes,
+	type ScannedField,
+	scannedFields,
+} from "./fixed.ts";
 import { resolvePath, showPath } from "./paths.ts";
 import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { type NoteRow, type Store, statusLabel } from "./store.ts";
 
-type Field = (typeof TEXT_FIELD_ORDER)[number];
+type Field = ScannedField["name"];
 
 /** What `draft` prints when it has no input: the fields of each kind. */
 export const DRAFT_FIELDS_TEXT = [
@@ -46,17 +46,6 @@ const CLIENT_FAILED =
 
 const fail = (text: string, exit: 1 | 2 | 3): CommandResult => ({ text, exit });
 
-/** The text fields of a note in `TEXT_FIELD_ORDER`, only those present. */
-function textFields(content: object): [Field, string][] {
-	const source = content as Record<string, unknown>;
-	const out: [Field, string][] = [];
-	for (const field of TEXT_FIELD_ORDER) {
-		const value = Object.hasOwn(source, field) ? source[field] : undefined;
-		if (typeof value === "string") out.push([field, value]);
-	}
-	return out;
-}
-
 /** The kinds of every finding, each once, sorted. */
 function kindsOf(findings: readonly ContextFinding[]): string[] {
 	return [...new Set(findings.map((finding) => finding.kind))].sort();
@@ -72,11 +61,15 @@ type Scan =
 			mechanical: boolean;
 	  };
 
-/** Scans each present text field on its own (per-field scanning: a secret split across fields is not caught). */
+/**
+ * Scans each present text field and the version on its own (per-field scanning: a secret split
+ * across fields is not caught). A finding in the version is never fixed mechanically: the
+ * draft is then the not-mechanical case, saved as written.
+ */
 function scanContent(content: NoteContent, ctx: ScanContext): Scan {
 	const rules = new Set<string>();
 	const byField: [Field, ContextFinding[]][] = [];
-	for (const [field, text] of textFields(content)) {
+	for (const { name: field, text } of scannedFields(content)) {
 		const outcome = scanOutgoing(text, ctx);
 		if (outcome.outcome === "secret") {
 			for (const rule of outcome.rules) rules.add(rule);
@@ -91,7 +84,9 @@ function scanContent(content: NoteContent, ctx: ScanContext): Scan {
 		outcome: "context",
 		byField,
 		kinds: kindsOf(all),
-		mechanical: byField.every(([, findings]) => isMechanical(findings)),
+		mechanical: byField.every(
+			([field, findings]) => field !== "version" && isMechanical(findings),
+		),
 	};
 }
 
@@ -228,10 +223,13 @@ async function draft(
 		return fail("invalid draft: unknown-field", 2);
 	}
 
-	// prepareDraft strips and does not say what it stripped: compare first
+	// prepareDraft strips and does not say what it stripped: compare first (the text fields
+	// only: the version's charset cannot hold a forbidden character)
 	const stripped: Field[] = [];
-	for (const [field, text] of textFields(parsed)) {
-		if (stripForbidden(text) !== text) stripped.push(field);
+	for (const { name: field, text } of scannedFields(parsed)) {
+		if (field !== "version" && stripForbidden(text) !== text) {
+			stripped.push(field);
+		}
 	}
 	const prepared = prepareDraft({ formatVersion: 1, kind, ...parsed });
 	if (!prepared.ok) return fail(`invalid draft: ${prepared.error}`, 2);

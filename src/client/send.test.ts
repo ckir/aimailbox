@@ -464,6 +464,55 @@ describe("re-scan at send", () => {
 		nothingStored(env);
 	});
 
+	test("a stored draft whose version now holds a secret is refused (12.1: the version is scanned too)", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		for (const kind of [
+			"aws-access-key-id",
+			"github-token",
+			"slack-token",
+			"npm-token",
+			"api-key-prefix",
+		]) {
+			const secret = fakeSecret(kind);
+			const id = await draftOn(env);
+			const bytes = fixedBytes({
+				formatVersion: 1,
+				kind: "problem",
+				...PROBLEM,
+				version: secret,
+			} as NoteContent);
+			const next = forge(env, id, { bytes }, true);
+			const result = await runSend(env.seam, env.store, next);
+			expect<unknown>(result).toEqual({ text: refusal(kind), exit: 1 });
+			expect<unknown>(result.text.includes(secret)).toBe(false);
+			nothingStored(env);
+		}
+	});
+
+	test("ordinary versions are drafted and sent", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		const commit = Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) =>
+			b.toString(16).padStart(2, "0"),
+		).join("");
+		let n = 0;
+		for (const version of [
+			"1.2.3+build.5",
+			"1.0.0-rc.1",
+			commit,
+			"2:1.2.3-4ubuntu1",
+		]) {
+			n += 1;
+			const id = await draftOn(env, env.seam, { ...PROBLEM, version });
+			expect<unknown>(await runSend(env.seam, env.store, id)).toEqual({
+				text: SAVED(n),
+				exit: 0,
+			});
+			expect<unknown>(noteRow(env, n)?.bytes.includes(version)).toBe(true);
+		}
+	});
+
 	test("the re-scan uses the send call's context: a value from the send environment is found", async () => {
 		const env = await setup();
 		writePolicy(policy("allow"));

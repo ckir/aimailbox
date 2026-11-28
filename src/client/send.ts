@@ -8,11 +8,11 @@
 // and the note's insertion in one transaction, so two sends of one id make one note.
 
 import { canonicalise } from "../core/address.ts";
-import { prepareDraft, TEXT_FIELD_ORDER } from "../core/note.ts";
+import { prepareDraft } from "../core/note.ts";
 import { policyPermission, type Resolution } from "../core/policy.ts";
 import { scanOutgoing } from "../core/scanner.ts";
 import { scanContext, workspaceFacts } from "./context.ts";
-import { draftId, fixedBytes } from "./fixed.ts";
+import { draftId, fixedBytes, scannedFields } from "./fixed.ts";
 import { shellQuote, showPath } from "./paths.ts";
 import { type Decision, decide, stricter } from "./policy-file.ts";
 import { COMMAND_NAME } from "./rule.ts";
@@ -44,17 +44,6 @@ export async function runSend(
 		// no message of the error: it could hold a path or a piece of the draft
 		return fail(CLIENT_FAILED, 3);
 	}
-}
-
-/** The strings of a note's text fields, in `TEXT_FIELD_ORDER`. */
-function textsOf(content: object): string[] {
-	const source = content as Record<string, unknown>;
-	const out: string[] = [];
-	for (const field of TEXT_FIELD_ORDER) {
-		const value = Object.hasOwn(source, field) ? source[field] : undefined;
-		if (typeof value === "string") out.push(value);
-	}
-	return out;
 }
 
 /** 9.6 rule 4: no policy can be established for a vanished workspace; the clamp only restricts. */
@@ -122,7 +111,7 @@ async function send(
 	const ws = await workspaceFacts(seam);
 	const ctx = scanContext(seam, ws);
 	const rules = new Set<string>();
-	for (const text of textsOf(content)) {
+	for (const { text } of scannedFields(content)) {
 		const outcome = scanOutgoing(text, ctx);
 		if (outcome.outcome === "secret") {
 			for (const rule of outcome.rules) rules.add(rule);
