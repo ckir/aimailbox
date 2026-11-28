@@ -18,7 +18,7 @@ import {
 	resolvePolicy,
 } from "../core/policy.ts";
 import { factsFor, type Workspace } from "./context.ts";
-import { policyPath, resolvePath, showPath } from "./paths.ts";
+import { NO_HOME, policyPath, resolvePath, showPath } from "./paths.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 
 export type PolicyProblem =
@@ -31,15 +31,16 @@ export type Decision = {
 	resolution: Resolution;
 	permission: Permission;
 	problem?: PolicyProblem;
-	/** The resolved call directory the decision was taken for. */
+	/**
+	 * The resolved call directory the decision was taken for; when the call directory cannot
+	 * be resolved (problem "unresolvable"), the raw call directory as it was given.
+	 */
 	directory: string;
 };
 
 type Place = Pick<Workspace, "callDir" | "workspaceDir" | "rawRemotes">;
 
 const VETO_FILE = ".aimailbox-veto";
-const NO_HOME =
-	"no home directory found; set AIMAILBOX_CONFIG_DIR and AIMAILBOX_DATA_DIR";
 const FILE_MODE = 0o600;
 const DIRECTORY_MODE = 0o700;
 

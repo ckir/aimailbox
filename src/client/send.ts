@@ -19,8 +19,9 @@ import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { type NewNote, type Store, statusLabel } from "./store.ts";
 
-const DRAFT_ID = /^[0-9a-f]{16}$/;
-const BAD_ID = "a draft id is 16 lowercase hexadecimal characters";
+/** A draft id: 16 lowercase hexadecimal characters. */
+export const DRAFT_ID = /^[0-9a-f]{16}$/;
+export const BAD_ID = "a draft id is 16 lowercase hexadecimal characters";
 const CLIENT_FAILED =
 	"the client failed while sending the draft; nothing was sent.";
 const NO_COMMAND =

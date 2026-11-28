@@ -17,7 +17,7 @@ import {
 	scanOutgoing,
 } from "../core/scanner.ts";
 import { stripForbidden } from "../core/text.ts";
-import { scanContext, type Workspace, workspaceFacts } from "./context.ts";
+import { scanContext, workspaceFacts } from "./context.ts";
 import {
 	draftId,
 	fixedBytes,
@@ -28,6 +28,7 @@ import { resolvePath, showPath } from "./paths.ts";
 import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { type NoteRow, type Store, statusLabel } from "./store.ts";
+import { visibleFrom } from "./visibility.ts";
 
 type Field = ScannedField["name"];
 
@@ -41,6 +42,7 @@ export const DRAFT_FIELDS_TEXT = [
 const PUBLIC_DOMAIN =
 	"This note will be public and dedicated to the public domain (CC0 1.0).";
 const NOT_JSON_OBJECT = "draft input is not a JSON object";
+export const BAD_KIND = "kind must be problem or question";
 const CLIENT_FAILED =
 	"the client failed while fixing the draft; nothing was sent.";
 
@@ -100,26 +102,6 @@ function redacted(
 		copy[field] = applyFixes(copy[field] as string, findings);
 	}
 	return copy;
-}
-
-/**
- * 9.6 rule 4: a note kept local because of context is shown only from the workspace it was
- * written in; one kept local by a veto only from that workspace or one sharing a remote.
- * Anything else that is not published or pending is not shown (fail closed).
- */
-export function visibleFrom(
-	note: Pick<NoteRow, "status" | "reason" | "workspaceDir" | "remotes">,
-	here: Pick<Workspace, "workspaceDir" | "remotes">,
-): boolean {
-	if (note.status === "published" || note.status === "pending") return true;
-	if (note.reason === "context") return note.workspaceDir === here.workspaceDir;
-	if (note.reason === "veto") {
-		return (
-			note.workspaceDir === here.workspaceDir ||
-			note.remotes.some((remote) => here.remotes.includes(remote))
-		);
-	}
-	return false;
 }
 
 /** `  L<n> <kind> | <label> | <summary>`, the kind and summary from the validated bytes, never from a column. */
@@ -200,7 +182,7 @@ async function draft(
 	args: { box: string; kind: string; file?: string; redact: boolean },
 ): Promise<CommandResult> {
 	if (args.kind !== "problem" && args.kind !== "question") {
-		return fail("kind must be problem or question", 2);
+		return fail(BAD_KIND, 2);
 	}
 	const kind = args.kind;
 	const address = canonicalise(args.box);

@@ -147,6 +147,8 @@ export type RealGitOptions = {
 	/** Where PATH and HOME come from; the process environment when omitted. */
 	env?: Readonly<Record<string, string | undefined>>;
 	timeoutMs?: number;
+	/** Variables added for a test seam only (testing.ts); the real seam passes none. */
+	extraEnv?: Readonly<Record<string, string>>;
 };
 
 /** `git` as a child process: five-variable environment, a time limit, a cap on stdout. */
@@ -159,6 +161,9 @@ export function realGit(options: RealGitOptions = {}): Seam["git"] {
 	};
 	if (source.PATH !== undefined) childEnv.PATH = source.PATH;
 	if (source.HOME !== undefined) childEnv.HOME = source.HOME;
+	for (const [name, value] of Object.entries(options.extraEnv ?? {})) {
+		childEnv[name] = value;
+	}
 	const failed = { ok: false, stdout: "" };
 
 	return async (args, cwd) => {

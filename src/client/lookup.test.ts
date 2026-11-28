@@ -826,6 +826,26 @@ describe("bare npm names typed in the wrong case (6.2 rule 7, R12)", () => {
 	});
 });
 
+describe("lookup validates what any store hands it", () => {
+	test("a row whose bytes fail validation is skipped even when the store did not skip it", async () => {
+		const env = await setup();
+		add(env, { bytes: questionBytes("GOOD-SENTINEL") });
+		const [row] = env.store.notesForBox(BOX);
+		if (row === undefined) throw new Error("no row");
+		const store: Store = {
+			...env.store,
+			notesForBox: () => [{ ...row, localId: 7, bytes: "BAD-SENTINEL" }, row],
+		};
+		const result = await runLookup(env.seam, store, { target: BOX, group: 1 });
+		expect<unknown>(result.exit).toBe(0);
+		expect<unknown>(result.text).not.toContain("BAD-SENTINEL");
+		expect<unknown>(result.text).not.toContain("L7");
+		expect<unknown>(result.text).toContain(
+			`  L${row.localId} question | pending: not connected | GOOD-SENTINEL`,
+		);
+	});
+});
+
 describe("failures", () => {
 	test("a throw from the store maps to exit 3 with one fixed line", async () => {
 		const env = await setup();

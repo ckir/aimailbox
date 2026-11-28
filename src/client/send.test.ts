@@ -420,6 +420,47 @@ describe("unknown, expired and damaged drafts", () => {
 	});
 });
 
+describe("drafts that the fixing changed still round-trip through send", () => {
+	test("a draft written with CRLF line ends is sent, not marked damaged", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		const id = await draftOn(env, env.seam, {
+			...PROBLEM,
+			whatHappened: "first line\r\nsecond line\r\n",
+		});
+		expect<unknown>(stored(env, id).bytes.includes("\\r")).toBe(false);
+		expect<unknown>(await runSend(env.seam, env.store, id)).toEqual({
+			text: SAVED(1),
+			exit: 0,
+		});
+	});
+
+	test("a draft fixed by --redact is sent, not marked damaged", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		env.seam.setStdin(
+			JSON.stringify({
+				...PROBLEM,
+				whatHappened: `it wrote ${home}/.cache/rtk and read ${work}/src/a.ts`,
+			}),
+		);
+		const result = await runDraft(env.seam, env.store, {
+			box: BOX,
+			kind: "problem",
+			redact: true,
+		});
+		const id = /^draft ok: ([0-9a-f]{16})$/m.exec(result.text)?.[1];
+		if (result.exit !== 0 || id === undefined) {
+			throw new Error(`draft failed: ${result.text}`);
+		}
+		expect<unknown>(stored(env, id).bytes.includes("<workspace>")).toBe(true);
+		expect<unknown>(await runSend(env.seam, env.store, id)).toEqual({
+			text: SAVED(1),
+			exit: 0,
+		});
+	});
+});
+
 describe("re-scan at send", () => {
 	const refusal = (rules: string): string =>
 		`refused: the stored draft now matches a secret rule (rule: ${rules}). The draft was deleted; nothing was stored or sent.`;

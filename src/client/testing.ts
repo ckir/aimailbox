@@ -5,6 +5,11 @@
 import type { Seam } from "./seam.ts";
 import * as seamReal from "./seam-real.ts";
 
+/** What the test seam's real git gets on top of the real seam's variables. */
+export const TEST_GIT_ENV: Readonly<Record<string, string>> = {
+	GIT_CONFIG_NOSYSTEM: "1",
+};
+
 /** The fixed clock of a test seam, in milliseconds. */
 export const TEST_NOW = 1_700_000_000_000;
 
@@ -66,10 +71,14 @@ export function testSeam(dir: string, options: TestSeamOptions = {}): TestSeam {
 			userName: () => options.userName ?? "testuser",
 			addresses: () => options.addresses ?? ["192.0.2.7"],
 		},
-		// git sees PATH and the test home only, so a developer's global git settings never leak in
+		// git sees PATH and the test home only, so a developer's global git settings never leak
+		// in, and no system configuration (/etc/gitconfig) can change a fixture
 		git:
 			options.git ??
-			seamReal.realGit({ env: { PATH: process.env.PATH, HOME: homeDir } }),
+			seamReal.realGit({
+				env: { PATH: process.env.PATH, HOME: homeDir },
+				extraEnv: TEST_GIT_ENV,
+			}),
 		setInteractive(value) {
 			interactive = value;
 		},

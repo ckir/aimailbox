@@ -1,5 +1,9 @@
 import type { Seam } from "./seam.ts";
 
+/** What a command prints when there is no place for the config or data directory. */
+export const NO_HOME =
+	"no home directory found; set AIMAILBOX_CONFIG_DIR and AIMAILBOX_DATA_DIR";
+
 const isAbsolute = (value: string): boolean => value.startsWith("/");
 
 const stripSlashes = (value: string): string => value.replace(/\/+$/, "");

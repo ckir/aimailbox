@@ -6,19 +6,22 @@
 // failure. A usage error never echoes the offending token: it is untrusted text.
 
 import { workspaceFacts } from "./context.ts";
-import { runDraft } from "./draft.ts";
-import { runLookup, runRead } from "./lookup.ts";
-import { showPath, storePath } from "./paths.ts";
+import { BAD_KIND, runDraft } from "./draft.ts";
+import {
+	BAD_GROUP,
+	BAD_NOTE_NUMBER,
+	NOTE_ID,
+	runLookup,
+	runRead,
+} from "./lookup.ts";
+import { NO_HOME, showPath, storePath } from "./paths.ts";
 import { allowDirectory, showPolicy } from "./policy-file.ts";
 import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
-import { runSend } from "./send.ts";
+import { BAD_ID, DRAFT_ID, runSend } from "./send.ts";
 import { runStatus } from "./status.ts";
 import { openStore, type Store } from "./store.ts";
 
-// the same text as policy-file.ts and status.ts, which do not export it
-const NO_HOME =
-	"no home directory found; set AIMAILBOX_CONFIG_DIR and AIMAILBOX_DATA_DIR";
 // no message of the error: it could hold a path or a piece of a note
 const CLIENT_FAILED = "the client failed unexpectedly; nothing was changed.";
 
@@ -56,7 +59,20 @@ type Command =
 	| { name: "policy-allow"; directory: string }
 	| { name: "status" };
 
-type Parsed = { ok: true; command: Command } | { ok: false };
+/** `refused` is a command's own refusal of an argument (exit 2); without it, the usage text. */
+type Parsed =
+	| { ok: true; command: Command }
+	| { ok: false; refused?: CommandResult };
+
+/**
+ * A command's own argument check, settled here so that a refused command opens no store: it
+ * creates no store file, and a damaged store cannot turn the exit 2 into an exit 3. The texts
+ * are the commands' own, which still check for a direct call.
+ */
+const refuse = (text: string): Parsed => ({
+	ok: false,
+	refused: { text, exit: 2 },
+});
 
 type Spec = {
 	positionals: number;
@@ -112,7 +128,7 @@ function parseArguments(
 	return out.positionals.length === spec.positionals ? out : undefined;
 }
 
-/** `--group` as a number; anything but plain digits becomes NaN, which `lookup` refuses. */
+/** `--group` as a number; anything but plain digits becomes NaN, which `parse` refuses. */
 const groupNumber = (text: string | undefined): number =>
 	text === undefined
 		? 1
@@ -130,10 +146,12 @@ function parse(argv: readonly string[]): Parsed {
 				switches: [],
 			});
 			if (args === undefined) return { ok: false };
+			const group = groupNumber(args.values.get("--group"));
+			if (!Number.isSafeInteger(group) || group < 1) return refuse(BAD_GROUP);
 			const command: Command = {
 				name: "lookup",
 				target: args.positionals[0] as string,
-				group: groupNumber(args.values.get("--group")),
+				group,
 			};
 			const installed = args.values.get("--installed");
 			if (installed !== undefined) command.installed = installed;
@@ -145,12 +163,10 @@ function parse(argv: readonly string[]): Parsed {
 				values: [],
 				switches: [],
 			});
-			return args === undefined
-				? { ok: false }
-				: {
-						ok: true,
-						command: { name: "read", id: args.positionals[0] as string },
-					};
+			if (args === undefined) return { ok: false };
+			const id = args.positionals[0] as string;
+			if (!NOTE_ID.test(id)) return refuse(BAD_NOTE_NUMBER);
+			return { ok: true, command: { name: "read", id } };
 		}
 		case "draft": {
 			const args = parseArguments(rest, {
@@ -159,10 +175,12 @@ function parse(argv: readonly string[]): Parsed {
 				switches: ["--redact"],
 			});
 			if (args === undefined) return { ok: false };
+			const kind = args.positionals[1] as string;
+			if (kind !== "problem" && kind !== "question") return refuse(BAD_KIND);
 			const command: Command = {
 				name: "draft",
 				box: args.positionals[0] as string,
-				kind: args.positionals[1] as string,
+				kind,
 				redact: args.switches.has("--redact"),
 			};
 			// `--file -` and no `--file` both mean standard input
@@ -176,12 +194,10 @@ function parse(argv: readonly string[]): Parsed {
 				values: [],
 				switches: [],
 			});
-			return args === undefined
-				? { ok: false }
-				: {
-						ok: true,
-						command: { name: "send", id: args.positionals[0] as string },
-					};
+			if (args === undefined) return { ok: false };
+			const id = args.positionals[0] as string;
+			if (!DRAFT_ID.test(id)) return refuse(BAD_ID);
+			return { ok: true, command: { name: "send", id } };
 		}
 		case "policy": {
 			const [sub, ...more] = rest;
@@ -259,7 +275,7 @@ async function dispatch(
 ): Promise<CommandResult> {
 	const parsed = parse(argv);
 	// a usage error is settled before anything is opened: it creates no store
-	if (!parsed.ok) return usage();
+	if (!parsed.ok) return parsed.refused ?? usage();
 	const command = parsed.command;
 	switch (command.name) {
 		case "lookup":

@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { TEST_NOW, testSeam } from "./testing.ts";
 
 describe("testSeam", () => {
@@ -29,6 +32,32 @@ describe("testSeam", () => {
 		expect<unknown>(testSeam("/t", { interactive: true }).isInteractive()).toBe(
 			true,
 		);
+	});
+
+	test("the real git of a test seam runs with GIT_CONFIG_NOSYSTEM=1", async () => {
+		const dir = fs.realpathSync(
+			fs.mkdtempSync(path.join(os.tmpdir(), "aimb-testing-")),
+		);
+		const saved = process.env.PATH;
+		try {
+			const bin = path.join(dir, "bin");
+			fs.mkdirSync(bin);
+			fs.writeFileSync(path.join(bin, "git"), "#!/bin/sh\n/usr/bin/env\n", {
+				mode: 0o755,
+			});
+			// the seam takes PATH when it is made: a git that prints its environment
+			process.env.PATH = bin;
+			const seam = testSeam(dir);
+			process.env.PATH = saved;
+			const result = await seam.git(["status"], dir);
+			expect<unknown>(result.ok).toBe(true);
+			expect<unknown>(
+				result.stdout.split("\n").includes("GIT_CONFIG_NOSYSTEM=1"),
+			).toBe(true);
+		} finally {
+			process.env.PATH = saved;
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	test("setStdin makes readStdin return the text, or too-long over the cap", async () => {

@@ -11,22 +11,22 @@ import { LIMITS } from "../core/limits.ts";
 import type { NoteContent } from "../core/note.ts";
 import { cleanText, prepareDraft } from "../core/note.ts";
 import { type Workspace, workspaceFacts } from "./context.ts";
-import { visibleFrom } from "./draft.ts";
 import { fixedBytes } from "./fixed.ts";
 import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { type NoteRow, type Store, statusLabel } from "./store.ts";
+import { visibleFrom } from "./visibility.ts";
 import { readWorkspaceFiles } from "./workspace-files.ts";
 
 const LOOKUP_FAILED =
 	"the client failed while listing notes; nothing was changed.";
 const READ_FAILED =
 	"the client failed while reading the note; nothing was changed.";
-const BAD_GROUP = "--group must be a whole number of 1 or more";
+export const BAD_GROUP = "--group must be a whole number of 1 or more";
 const BAD_INSTALLED = "--installed is not a valid version for this box";
 const BAD_NAME =
 	"not a box address or a name: use letters, digits and . _ @ ~ / - only";
-const BAD_NOTE_NUMBER =
+export const BAD_NOTE_NUMBER =
 	"no such note: not a note number (a note is named L<number>, for example L3)";
 const NO_NOTES = "this machine has no notes for this box.";
 const NOTES_HEAD =
@@ -65,13 +65,12 @@ function validated(bytes: string): Valid | undefined {
 }
 
 /**
- * `  L<n> <kind> | <label> | <summary>[ | version <v>]`. The gate is `prepareDraft`; the
+ * `  L<n> <kind> | <label> | <summary>[ | version <v>]`. The gate is `prepareDraft`, run once
+ * in `visibleNotes`; the
  * summary is cleaned from the stored string, so the cleaning is what the output depends on
  * (for a valid row it gives the text `prepareDraft` already stripped).
  */
-function noteLine(note: NoteRow): string | undefined {
-	const valid = validated(note.bytes);
-	if (valid === undefined) return undefined;
+function noteLine({ note, valid }: Shown): string {
 	const stored = valid.raw.summary;
 	const summary = cleanText(
 		typeof stored === "string" ? stored : valid.content.summary,
@@ -91,16 +90,22 @@ function noteLine(note: NoteRow): string | undefined {
 	return parts.join(" | ");
 }
 
+/** A stored note that is shown: the row and its bytes, validated once. */
+type Shown = { note: NoteRow; valid: Valid };
+
 /** The notes of `box` that belong here (9.6 rule 4) and pass validation, newest first. */
 function visibleNotes(
 	store: Store,
 	box: string,
 	here: Pick<Workspace, "workspaceDir" | "remotes">,
-): NoteRow[] {
-	return store
-		.notesForBox(box)
-		.filter((note) => visibleFrom(note, here))
-		.filter((note) => validated(note.bytes) !== undefined);
+): Shown[] {
+	const shown: Shown[] = [];
+	for (const note of store.notesForBox(box)) {
+		if (!visibleFrom(note, here)) continue;
+		const valid = validated(note.bytes);
+		if (valid !== undefined) shown.push({ note, valid });
+	}
+	return shown;
 }
 
 const lastSegment = (box: string): string =>
@@ -213,10 +218,7 @@ async function lookup(
 	const notes = visibleNotes(store, box, ws);
 	const start = (group - 1) * LIMITS.summariesPerGroup;
 	const end = start + LIMITS.summariesPerGroup;
-	const lines = notes
-		.slice(start, end)
-		.map(noteLine)
-		.filter((line): line is string => line !== undefined);
+	const lines = notes.slice(start, end).map(noteLine);
 	const block: string[] = [];
 	if (notes.length === 0) {
 		block.push(NO_NOTES);
@@ -245,7 +247,7 @@ async function lookup(
 }
 
 /** `L<digits>`: at most 15 digits, so the number is a safe integer. */
-const NOTE_ID = /^L([0-9]{1,15})$/;
+export const NOTE_ID = /^L([0-9]{1,15})$/;
 
 export async function runRead(
 	seam: Seam,

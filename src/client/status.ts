@@ -3,15 +3,12 @@
 // through `showPath` (a directory name can hold a line feed or an escape sequence).
 
 import { workspaceFacts } from "./context.ts";
-import { policyPath, showPath, storePath } from "./paths.ts";
+import { NO_HOME, policyPath, showPath, storePath } from "./paths.ts";
 import { decide, loadPolicy } from "./policy-file.ts";
 import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import type { Store } from "./store.ts";
 
-// the same text as policy-file.ts, which does not export it
-const NO_HOME =
-	"no home directory found; set AIMAILBOX_CONFIG_DIR and AIMAILBOX_DATA_DIR";
 const FAILED =
 	"the client failed while reading its state; nothing was changed.";
 

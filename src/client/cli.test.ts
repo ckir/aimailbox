@@ -447,6 +447,39 @@ describe("draft: --file, standard input and --redact", () => {
 	});
 });
 
+describe("a command's own argument refusal comes before the store is opened", () => {
+	const refused: [string[], string][] = [
+		[
+			["send", "not-an-id"],
+			"a draft id is 16 lowercase hexadecimal characters",
+		],
+		[
+			["read", "banana"],
+			"no such note: not a note number (a note is named L<number>, for example L3)",
+		],
+		[["draft", "x", "reply"], "kind must be problem or question"],
+		[
+			["lookup", "x", "--group", "0"],
+			"--group must be a whole number of 1 or more",
+		],
+	];
+	for (const [argv, text] of refused) {
+		test(`${argv.join(" ")}: exit 2, no store file is created`, async () => {
+			expect<unknown>(await run(argv)).toEqual({ text, exit: 2 });
+			expect<unknown>(fs.existsSync(data)).toBe(false);
+		});
+
+		test(`${argv.join(" ")}: exit 2 even with an unreadable store file`, async () => {
+			fs.mkdirSync(data, { recursive: true });
+			fs.writeFileSync(
+				storeFile(),
+				"this is not a database file. ".repeat(200),
+			);
+			expect<unknown>(await run(argv)).toEqual({ text, exit: 2 });
+		});
+	}
+});
+
 describe("the store is opened once per run, and only for the commands that need it", () => {
 	/** A seam that counts how many times the store file is looked for. */
 	function counting(options: Options = {}): {
@@ -585,7 +618,7 @@ describe("a store the client cannot use stops the commands that need it, exit 3"
 });
 
 describe("an exception thrown by the seam is caught: exit 3, one line, nothing of the error", () => {
-	test("a clock that throws stops the store being opened: exit 3", async () => {
+	test("a clock that throws is caught by openStore's own catch (the store cannot be read): exit 3", async () => {
 		const inner = makeSeam();
 		const seam: Seam = {
 			...inner,
@@ -626,12 +659,24 @@ describe("the client uses the seam and nothing else", () => {
 	const FORBIDDEN = [
 		"process.",
 		"Bun.spawn",
+		"Bun.env",
+		"Bun.file",
+		"Bun.write",
+		"Bun.stdin",
 		"node:fs",
 		"node:os",
+		'from "fs"',
+		'from "os"',
+		'from "child_process"',
+		'from "node:child_process"',
 		"Date.now",
+		"new Date(",
 		"Math.random",
 		"crypto.getRandomValues",
 	];
+	/** The one file that may open the SQLite store. */
+	const SQLITE = "bun:sqlite";
+	const SQLITE_FILE = "store.ts";
 	const EXEMPT = new Set(["seam-real.ts", "main.ts", "testing.ts"]);
 
 	test("no product file reaches the process, the clock, randomness or the file system directly", () => {
@@ -650,6 +695,7 @@ describe("the client uses the seam and nothing else", () => {
 			"status.ts",
 			"policy-file.ts",
 			"store.ts",
+			"visibility.ts",
 		]) {
 			expect<unknown>(files.includes(known)).toBe(true);
 		}
@@ -661,6 +707,30 @@ describe("the client uses the seam and nothing else", () => {
 			}
 		}
 		expect<unknown>(hits).toEqual([]);
+	});
+
+	test("no product file but store.ts uses SQLite, the exempt ones included", () => {
+		const dir = import.meta.dir;
+		const files = fs
+			.readdirSync(dir)
+			.filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"));
+		for (const known of [...EXEMPT, SQLITE_FILE]) {
+			expect<unknown>(files.includes(known)).toBe(true);
+		}
+		const hits = files.filter(
+			(name) =>
+				name !== SQLITE_FILE &&
+				fs.readFileSync(path.join(dir, name), "utf8").includes(SQLITE),
+		);
+		expect<unknown>(hits).toEqual([]);
+	});
+
+	test("the SQLite scan can see a hit: store.ts does use it", () => {
+		const text = fs.readFileSync(
+			path.join(import.meta.dir, SQLITE_FILE),
+			"utf8",
+		);
+		expect<unknown>(text.includes(`from "${SQLITE}"`)).toBe(true);
 	});
 
 	test("the scan can see a hit", () => {

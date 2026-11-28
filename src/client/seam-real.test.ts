@@ -267,6 +267,30 @@ describe("realGit", () => {
 		]);
 	});
 
+	test("extraEnv adds its variables; without it the environment stays the four above", async () => {
+		const bin = fakeGit("git-extra", "/usr/bin/env");
+		const git = realGit({
+			env: { PATH: bin, HOME: "/home/someone" },
+			extraEnv: { GIT_CONFIG_NOSYSTEM: "1" },
+		});
+		const result = await git(["status"], root);
+		const shellOwn = new Set(["PWD", "OLDPWD", "SHLVL", "_"]);
+		const seen = result.stdout
+			.split("\n")
+			.filter((line) => line !== "")
+			.sort()
+			.filter((line) => !shellOwn.has(line.slice(0, line.indexOf("="))));
+		expect<unknown>(seen).toEqual([
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_OPTIONAL_LOCKS=0",
+			"HOME=/home/someone",
+			"LC_ALL=C",
+			`PATH=${bin}`,
+		]);
+		const plain = await realGit({ env: { PATH: bin } })(["status"], root);
+		expect<unknown>(plain.stdout.includes("GIT_CONFIG_NOSYSTEM")).toBe(false);
+	});
+
 	test("a missing HOME is left out, not set empty", async () => {
 		const bin = fakeGit("git-nohome", "/usr/bin/env");
 		const git = realGit({ env: { PATH: bin } });

@@ -188,6 +188,21 @@ describe("workspaceFacts: the working tree", () => {
 		expect<unknown>(ws.remotes).toEqual([]);
 	});
 
+	test("git that throws after the top level succeeded: no exception, the facts degrade", async () => {
+		const dir = freshDir("throw-later");
+		const git: Seam["git"] = async (args) => {
+			if (args[0] === "rev-parse") return { ok: true, stdout: `${dir}\n` };
+			if (args[0] === "for-each-ref") return { ok: true, stdout: "feature\n" };
+			throw new Error("boom");
+		};
+		const ws = await workspaceFacts(testSeam(root, { cwd: dir, git }));
+		expect<unknown>(ws.workspaceDir).toBe(dir);
+		expect<unknown>(ws.remotes).toEqual([]);
+		expect<unknown>(ws.rawRemotes).toEqual([]);
+		// the command that answered still counts
+		expect<unknown>(ws.branches).toEqual(["feature"]);
+	});
+
 	test("a failed top-level command is the only git command that runs", async () => {
 		const dir = freshDir("one-call");
 		const { git, calls } = scriptedGit({
