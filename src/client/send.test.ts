@@ -9,6 +9,7 @@ import { fakeSecret, randomAlnum } from "../core/secret-fixtures.ts";
 import { runDraft } from "./draft.ts";
 import { draftId, fixedBytes } from "./fixed.ts";
 import { shellQuote, showPath } from "./paths.ts";
+import { allowDirectory } from "./policy-file.ts";
 import type { Seam } from "./seam.ts";
 import { runSend } from "./send.ts";
 import { type DraftRow, openStore, type Store } from "./store.ts";
@@ -174,6 +175,24 @@ function denyText(dir: string, n = 1): string {
 		quoted === undefined
 			? "the directory name has characters that cannot be shown safely, so no command is offered; the human can add the rule by editing the policy file"
 			: `so that later sends from here are accepted, the human can run, at an interactive terminal (an agent must not run this): aimailbox policy allow ${quoted}`,
+	].join("\n");
+}
+
+/** The deny text when the allow command would not allow: a rule elsewhere still denies. */
+function ruleDeniesText(dir: string, n = 1): string {
+	return [
+		`not sent: the policy denies sending from ${showPath(dir)} (deny).`,
+		`saved on this machine as L${n} (pending: policy), in its fixed form. This client version cannot publish; the note waits on this machine.`,
+		`a rule in the policy file denies sending from here; the human can change it by editing ${showPath(path.join(config, "policy.json"))}`,
+	].join("\n");
+}
+
+/** The deny text when the policy file has a problem: the problem line names the cause, no command. */
+function problemDenyText(dir: string, problem: string, n = 1): string {
+	return [
+		`not sent: the policy denies sending from ${showPath(dir)} (deny).`,
+		`saved on this machine as L${n} (pending: policy), in its fixed form. This client version cannot publish; the note waits on this machine.`,
+		`the policy file could not be read, so the default (deny) applied: ${problem}`,
 	].join("\n");
 }
 
@@ -659,7 +678,7 @@ describe("policy at send time", () => {
 		writePolicy("{ not json");
 		const id = await draftOn(env);
 		expect<unknown>(await runSend(env.seam, env.store, id)).toEqual({
-			text: `${denyText(work)}\nthe policy file could not be read, so the default (deny) applied: not-json`,
+			text: problemDenyText(work, "not-json"),
 			exit: 1,
 		});
 		expectNote(env, 1, "pending", "policy");
@@ -685,6 +704,68 @@ describe("policy at send time", () => {
 			exit: 1,
 		});
 		expectNote(env, 1, "pending", "policy");
+	});
+
+	test("a remote deny rule: the allow command is not offered, the rule line is (the measured case)", async () => {
+		const env = await setup({
+			git: scriptedGit({ "rev-parse": `${work}\n`, config: GIT_REMOTE }),
+		});
+		writePolicy(
+			policy("deny", [{ remote: "example.com/acme/rtk", mode: "deny" }]),
+		);
+		const id = await draftOn(env);
+		const result = await runSend(env.seam, env.store, id);
+		expect<unknown>(result).toEqual({ text: ruleDeniesText(work), exit: 1 });
+		expect<unknown>(result.text.includes("policy allow")).toBe(false);
+		// the command it no longer offers would not have helped: after it, sending is still denied
+		const human = env.at(work);
+		human.setInteractive(true);
+		expect<unknown>((await allowDirectory(human, work)).exit).toBe(0);
+		const again = await draftOn(env, env.seam, {
+			...PROBLEM,
+			summary: "again",
+		});
+		expect<unknown>(await runSend(env.seam, env.store, again)).toEqual({
+			text: ruleDeniesText(work, 2),
+			exit: 1,
+		});
+	});
+
+	test("a stricter ancestor deny rule: the rule line, never the command", async () => {
+		const env = await setup();
+		writePolicy(
+			policy("allow", [{ directory: path.dirname(work), mode: "deny" }]),
+		);
+		const id = await draftOn(env);
+		const result = await runSend(env.seam, env.store, id);
+		expect<unknown>(result).toEqual({ text: ruleDeniesText(work), exit: 1 });
+		expect<unknown>(result.text.includes("policy allow")).toBe(false);
+	});
+
+	test("an origin the new rule would not cover keeps the deny: the rule line", async () => {
+		const env = await setup();
+		writePolicy(policy("deny"));
+		const id = await draftOn(env);
+		// the send place and the origin tie on deny; the send place supplies the directory
+		const result = await runSend(env.at(other), env.store, id);
+		expect<unknown>(result).toEqual({ text: ruleDeniesText(other), exit: 1 });
+	});
+
+	test("where the command would allow, it is offered exactly, and running it lets the next send through", async () => {
+		const env = await setup();
+		const id = await draftOn(env);
+		const result = await runSend(env.seam, env.store, id);
+		expect<unknown>(result).toEqual({ text: denyText(work), exit: 1 });
+		const command = `aimailbox policy allow ${shellQuote(work)}`;
+		expect<unknown>(result.text.endsWith(command)).toBe(true);
+		const human = env.at(work);
+		human.setInteractive(true);
+		expect<unknown>((await allowDirectory(human, work)).exit).toBe(0);
+		const next = await draftOn(env, env.seam, { ...PROBLEM, summary: "next" });
+		expect<unknown>(await runSend(env.seam, env.store, next)).toEqual({
+			text: SAVED(2),
+			exit: 0,
+		});
 	});
 
 	test("a directory name with an apostrophe is quoted by shellQuote in the allow command", async () => {
@@ -873,8 +954,9 @@ describe("the stricter of the send call and the draft's origin", () => {
 		);
 		const id = await draftOn(env);
 		const sender = env.at(other, { git: failingGit });
+		// an allow rule for the origin's directory would not beat the remote rule: no command
 		expect<unknown>(await runSend(sender, env.store, id)).toEqual({
-			text: denyText(work),
+			text: ruleDeniesText(work),
 			exit: 1,
 		});
 		expectNote(env, 1, "pending", "policy");

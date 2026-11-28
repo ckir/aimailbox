@@ -13,8 +13,8 @@ import { policyPermission, type Resolution } from "../core/policy.ts";
 import { scanOutgoing } from "../core/scanner.ts";
 import { scanContext, workspaceFacts } from "./context.ts";
 import { draftId, fixedBytes, scannedFields } from "./fixed.ts";
-import { shellQuote, showPath } from "./paths.ts";
-import { type Decision, decide, stricter } from "./policy-file.ts";
+import { policyPath, shellQuote, showPath } from "./paths.ts";
+import { type Decision, decide, stricter, wouldAllow } from "./policy-file.ts";
 import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { type NewNote, type Store, statusLabel } from "./store.ts";
@@ -63,6 +63,34 @@ function clamped(decision: Decision): Decision {
 	};
 	if (decision.problem !== undefined) out.problem = decision.problem;
 	return out;
+}
+
+/**
+ * What a deny tells the human to do. The `policy allow` command is offered only when running it
+ * would let a send from both places through (`wouldAllow`); when a rule elsewhere would still
+ * deny, the line names the policy file instead; when the policy file has a problem, the problem
+ * line already names the cause and no command is offered (`policy allow` refuses then).
+ */
+async function allowOffer(
+	seam: Seam,
+	decision: Decision,
+	places: Parameters<typeof wouldAllow>[1],
+): Promise<string[]> {
+	if (decision.problem !== undefined) return [];
+	if (!(await wouldAllow(seam, places, decision.directory))) {
+		const file = policyPath(seam);
+		return file === undefined
+			? []
+			: [
+					`a rule in the policy file denies sending from here; the human can change it by editing ${showPath(file)}`,
+				];
+	}
+	const quoted = shellQuote(decision.directory);
+	return [
+		quoted === undefined
+			? NO_COMMAND
+			: `so that later sends from here are accepted, the human can run, at an interactive terminal (an agent must not run this): ${COMMAND_NAME} policy allow ${quoted}`,
+	];
 }
 
 /** Whether the origin workspace directory is gone; a file system that cannot answer counts as gone. */
@@ -129,11 +157,12 @@ async function send(
 
 	// the stricter of the send call and the origin; the origin's stored canonical remotes stand for raw ones
 	const here = await decide(seam, ws);
-	const origin = await decide(seam, {
+	const originPlace = {
 		callDir: draft.callDir,
 		workspaceDir: draft.workspaceDir,
 		rawRemotes: draft.remotes,
-	});
+	};
+	const origin = await decide(seam, originPlace);
 	const gone = await isGone(seam, draft.workspaceDir);
 	const decision = stricter(here, gone ? clamped(origin) : origin);
 	const vanished =
@@ -198,13 +227,11 @@ async function send(
 				];
 	} else {
 		note = decided("pending", "policy");
-		const quoted = shellQuote(decision.directory);
+		const allowLine = await allowOffer(seam, decision, [ws, originPlace]);
 		lines = (n) => [
 			`not sent: the policy denies sending from ${showPath(decision.directory)} (${decision.resolution.mode}).`,
 			`saved on this machine as L${n} (${statusLabel("pending", "policy")}), in its fixed form. This client version cannot publish; the note waits on this machine.`,
-			quoted === undefined
-				? NO_COMMAND
-				: `so that later sends from here are accepted, the human can run, at an interactive terminal (an agent must not run this): ${COMMAND_NAME} policy allow ${quoted}`,
+			...allowLine,
 			...problemLine,
 		];
 	}

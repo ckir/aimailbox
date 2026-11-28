@@ -17,7 +17,7 @@ import {
 	readPolicy,
 	resolvePolicy,
 } from "../core/policy.ts";
-import type { Workspace } from "./context.ts";
+import { factsFor, type Workspace } from "./context.ts";
 import { policyPath, resolvePath, showPath } from "./paths.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 
@@ -238,6 +238,104 @@ async function samePlace(
 	}
 }
 
+/** The policy `policy allow` starts from: the stored one, or the default with no rules. */
+function startingPolicy(stored: Stored & { state: "ok" | "missing" }): Policy {
+	return stored.state === "ok"
+		? stored.policy
+		: { ...DEFAULT_POLICY, rules: [] as PolicyEntry[] };
+}
+
+/**
+ * `existing` with an allow rule for the resolved `directory`, exactly as `policy allow`
+ * writes it: an existing rule for the same place is replaced where it stands, else the rule
+ * goes last; the result is validated again. Throws when the file system cannot answer.
+ */
+async function withAllowRule(
+	seam: Seam,
+	existing: Policy,
+	resolved: string,
+): Promise<ReturnType<typeof readPolicy>> {
+	const rule: PolicyEntry = { directory: resolved, mode: "allow" };
+	const rules: PolicyEntry[] = [];
+	let placed = false;
+	for (const entry of existing.rules) {
+		if (
+			"directory" in entry &&
+			(await samePlace(seam, entry.directory, resolved))
+		) {
+			// the existing rule for this directory is replaced where it stands
+			if (!placed) rules.push(rule);
+			placed = true;
+		} else {
+			rules.push(entry);
+		}
+	}
+	if (!placed) rules.push(rule);
+	return readPolicy({ ...existing, rules });
+}
+
+/**
+ * True only when, after `policy allow <directory>`, every place in `places` would resolve to
+ * allow (permission yes) and none is vetoed: the command `send` offers must do what it says.
+ * A remote rule, a stricter ancestor rule, a veto, a place the new rule does not cover and a
+ * policy file with a problem (which `policy allow` refuses) all give false; so does a file
+ * system that cannot answer. No policy path at all is read as the default, as `decide` does.
+ */
+export async function wouldAllow(
+	seam: Seam,
+	places: readonly Place[],
+	directory: string,
+): Promise<boolean> {
+	try {
+		const file = policyPath(seam);
+		const stored: Stored =
+			file === undefined ? { state: "missing" } : await readStored(seam, file);
+		if (stored.state === "problem") return false;
+		const resolved = await resolvePath(seam, directory);
+		const edited = await withAllowRule(seam, startingPolicy(stored), resolved);
+		if (!edited.ok) return false;
+		const policy = await resolveRules(seam, edited.value);
+		for (const place of places) {
+			const resolution = resolvePolicy(policy, {
+				directory: await resolvePath(seam, place.callDir),
+				remotes: place.rawRemotes,
+				vetoed: await isVetoed(seam, place),
+			});
+			if (
+				resolution.vetoed ||
+				policyPermission(resolution, "other") !== "yes"
+			) {
+				return false;
+			}
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The mode a call from `resolved` itself gets under `policy`, with that directory's own remotes
+ * and veto (a veto is a deny). The line it feeds is advisory: when the directory's facts cannot
+ * be gathered it falls back to what the directory rules alone give.
+ */
+async function effectiveMode(
+	seam: Seam,
+	policy: Policy,
+	resolved: string,
+): Promise<PolicyMode> {
+	let remotes: string[] = [];
+	let vetoed = false;
+	try {
+		const facts = await factsFor(seam, resolved);
+		remotes = facts.rawRemotes;
+		vetoed = await isVetoed(seam, facts);
+	} catch {
+		// advisory only: the directory rules alone
+	}
+	return resolvePolicy(policy, { directory: resolved, remotes, vetoed }).mode;
+}
+
 /** `policy allow <directory>`: a human at a terminal adds an allow rule. */
 export async function allowDirectory(
 	seam: Seam,
@@ -266,10 +364,7 @@ export async function allowDirectory(
 			exit: 1,
 		};
 	}
-	const existing: Policy =
-		stored.state === "ok"
-			? stored.policy
-			: { ...DEFAULT_POLICY, rules: [] as PolicyEntry[] };
+	const existing = startingPolicy(stored);
 
 	let resolved: string;
 	let edited: Policy;
@@ -277,23 +372,7 @@ export async function allowDirectory(
 	let warn: boolean;
 	try {
 		resolved = await resolvePath(seam, directory);
-		const rule: PolicyEntry = { directory: resolved, mode: "allow" };
-		const rules: PolicyEntry[] = [];
-		let placed = false;
-		for (const entry of existing.rules) {
-			if (
-				"directory" in entry &&
-				(await samePlace(seam, entry.directory, resolved))
-			) {
-				// the existing rule for this directory is replaced where it stands
-				if (!placed) rules.push(rule);
-				placed = true;
-			} else {
-				rules.push(entry);
-			}
-		}
-		if (!placed) rules.push(rule);
-		const validated = readPolicy({ ...existing, rules });
+		const validated = await withAllowRule(seam, existing, resolved);
 		if (!validated.ok) {
 			return {
 				text: `policy allow refused: the edited policy would not validate (${validated.error}), so the policy file ${shownFile} was not changed.`,
@@ -301,11 +380,11 @@ export async function allowDirectory(
 			};
 		}
 		edited = validated.value;
-		effective = resolvePolicy(await resolveRules(seam, edited), {
-			directory: resolved,
-			remotes: [],
-			vetoed: false,
-		}).mode;
+		effective = await effectiveMode(
+			seam,
+			await resolveRules(seam, edited),
+			resolved,
+		);
 		const home = seam.os.homeDir();
 		warn =
 			resolved === "/" ||

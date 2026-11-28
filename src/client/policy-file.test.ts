@@ -13,6 +13,7 @@ import {
 	loadPolicy,
 	showPolicy,
 	stricter,
+	wouldAllow,
 } from "./policy-file.ts";
 import type { Seam } from "./seam.ts";
 import type { TestSeam } from "./testing.ts";
@@ -771,6 +772,68 @@ describe("allowDirectory", () => {
 		});
 	});
 
+	test("the effective mode uses the directory's own remotes: a remote deny rule for its repository gives deny", async () => {
+		const env = setup();
+		const git: Seam["git"] = async (args) =>
+			args[0] === "rev-parse"
+				? { ok: true, stdout: `${env.work}\n` }
+				: args[0] === "config"
+					? {
+							ok: true,
+							stdout: "remote.origin.url https://example.com/acme/tool.git\n",
+						}
+					: { ok: false, stdout: "" };
+		const seam = testSeam(env.dir, {
+			env: { AIMAILBOX_CONFIG_DIR: `${env.dir}/config` },
+			interactive: true,
+			git,
+		});
+		writePolicy(
+			env,
+			policyOf([{ remote: "example.com/acme/tool", mode: "deny" }]),
+		);
+		const r = await allowDirectory(seam, env.work);
+		expect<unknown>(r).toEqual({
+			text: `rule added: ${env.work} allow\neffective mode for ${env.work}: deny`,
+			exit: 0,
+		});
+	});
+
+	test("the effective mode under a veto in the directory's working tree is deny", async () => {
+		const env = setup();
+		env.seam.setInteractive(true);
+		fs.writeFileSync(`${env.work}/.aimailbox-veto`, "");
+		const r = await allowDirectory(env.seam, env.work);
+		expect<unknown>(r).toEqual({
+			text: `rule added: ${env.work} allow\neffective mode for ${env.work}: deny`,
+			exit: 0,
+		});
+	});
+
+	test("when the directory's facts cannot be gathered the line keeps the directory rules' value", async () => {
+		const env = setup();
+		fs.writeFileSync(`${env.work}/.aimailbox-veto`, "");
+		let calls = 0;
+		const seam: Seam = {
+			...env.seam,
+			isInteractive: () => true,
+			os: {
+				...env.seam.os,
+				homeDir: () => {
+					calls += 1;
+					if (calls === 1) throw new Error("no home");
+					return `${env.dir}/home`;
+				},
+			},
+		};
+		const r = await allowDirectory(seam, env.work);
+		expect<unknown>(r).toEqual({
+			text: `rule added: ${env.work} allow\neffective mode for ${env.work}: allow`,
+			exit: 0,
+		});
+		expect<unknown>(calls).toBe(2);
+	});
+
 	const REFUSED: [string, string, string][] = [
 		[
 			"an unknown format",
@@ -1057,5 +1120,81 @@ describe("showPolicy", () => {
 			text: "no home directory found; set AIMAILBOX_CONFIG_DIR and AIMAILBOX_DATA_DIR",
 			exit: 3,
 		});
+	});
+});
+
+describe("wouldAllow", () => {
+	test("no policy file: an allow rule for the place allows it", async () => {
+		const env = setup();
+		expect<unknown>(
+			await wouldAllow(env.seam, [place(env.work)], env.work),
+		).toBe(true);
+	});
+
+	test("a place outside the new rule that the default denies: false", async () => {
+		const env = setup();
+		expect<unknown>(
+			await wouldAllow(
+				env.seam,
+				[place(`${env.work}/sub`), place(`${env.dir}/home`)],
+				env.work,
+			),
+		).toBe(false);
+	});
+
+	test("a remote deny rule on a place's remotes: false", async () => {
+		const env = setup();
+		writePolicy(
+			env,
+			policyOf([{ remote: "github.com/acme/rtk", mode: "deny" }]),
+		);
+		expect<unknown>(
+			await wouldAllow(
+				env.seam,
+				[place(env.work, ["git@github.com:acme/rtk.git"])],
+				env.work,
+			),
+		).toBe(false);
+		expect<unknown>(
+			await wouldAllow(env.seam, [place(env.work)], env.work),
+		).toBe(true);
+	});
+
+	test("a stricter ancestor rule, confirm-each or deny: false", async () => {
+		const env = setup();
+		for (const mode of ["confirm-each", "deny"]) {
+			writePolicy(env, policyOf([{ directory: env.dir, mode }]));
+			expect<unknown>(
+				await wouldAllow(env.seam, [place(env.work)], env.work),
+			).toBe(false);
+		}
+	});
+
+	test("an existing deny rule for the same place is replaced, as policy allow does: true", async () => {
+		const env = setup();
+		fs.symlinkSync(env.work, `${env.dir}/link`);
+		writePolicy(
+			env,
+			policyOf([{ directory: `${env.dir}/link`, mode: "deny" }]),
+		);
+		expect<unknown>(
+			await wouldAllow(env.seam, [place(env.work)], env.work),
+		).toBe(true);
+	});
+
+	test("a vetoed place: false", async () => {
+		const env = setup();
+		fs.writeFileSync(`${env.work}/.aimailbox-veto`, "");
+		expect<unknown>(
+			await wouldAllow(env.seam, [place(env.work)], env.work),
+		).toBe(false);
+	});
+
+	test("a policy file with a problem: false", async () => {
+		const env = setup();
+		writeFile(env.file, "{ not json");
+		expect<unknown>(
+			await wouldAllow(env.seam, [place(env.work)], env.work),
+		).toBe(false);
 	});
 });
