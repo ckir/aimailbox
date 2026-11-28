@@ -727,6 +727,105 @@ describe("bare names", () => {
 	});
 });
 
+describe("bare npm names typed in the wrong case (6.2 rule 7, R12)", () => {
+	const several = (name: string, boxes: string[]) =>
+		[
+			`several boxes match "${name}": ${boxes.join(", ")}; run again with one of them`,
+			`next: aimailbox lookup ${boxes[0]}`,
+		].join("\n");
+
+	test("MEAN with only npm/mean stored lists it and the client does not pick", async () => {
+		const env = await setup();
+		add(env, { box: "npm/mean", bytes: questionBytes("MEAN-SENTINEL") });
+		expect<unknown>(await look(env, "MEAN")).toEqual({
+			text: several("MEAN", ["npm/mean"]),
+			exit: 0,
+		});
+	});
+
+	test("MEAN with npm/mean and npm/Mean lists both, in the order of boxes()", async () => {
+		const env = await setup();
+		add(env, { box: "npm/mean" });
+		add(env, { box: "npm/Mean" });
+		expect<unknown>(await look(env, "MEAN")).toEqual({
+			text: several("MEAN", env.store.boxes()),
+			exit: 0,
+		});
+		expect(env.store.boxes()).toEqual(["npm/Mean", "npm/mean"]);
+	});
+
+	test("an exact match wins: mean with npm/MEAN and npm/mean lists npm/mean", async () => {
+		const env = await setup();
+		add(env, { box: "npm/MEAN", bytes: questionBytes("upper") });
+		add(env, { box: "npm/mean", bytes: questionBytes("lower") });
+		const result = await look(env, "mean");
+		expect(result.text.split("\n")[0]).toBe("lookup npm/mean");
+		expect(result.text).toContain("lower");
+		expect(result.text).not.toContain("upper");
+	});
+
+	test("an exact match on a scoped box wins over a case variant", async () => {
+		const env = await setup();
+		add(env, { box: "npm/@acme/Widget" });
+		add(env, { box: "npm/@acme/widget" });
+		expect((await look(env, "widget")).text.split("\n")[0]).toBe(
+			"lookup npm/@acme/widget",
+		);
+	});
+
+	test("a box of another ecosystem that differs only by case is not offered", async () => {
+		const env = await setup();
+		add(env, { box: "cargo/serde" });
+		add(env, { box: "pypi/requests" });
+		add(env, { box: "tool/example.com/acme/rtk" });
+		for (const name of ["SERDE", "Requests", "RTK"]) {
+			const result = await look(env, name);
+			expect(result.text.startsWith(`no box known for "${name}"`)).toBe(true);
+			expect(result.text).not.toContain("several boxes");
+		}
+	});
+
+	test("a case variant known only from a hidden note is not offered", async () => {
+		const env = await setup();
+		add(env, {
+			box: "npm/@secret/hidden-tool",
+			status: "local-only",
+			reason: "context",
+			workspaceDir: "/somewhere/else",
+		});
+		const result = await look(env, "HIDDEN-TOOL");
+		expect(result.text.startsWith('no box known for "HIDDEN-TOOL"')).toBe(true);
+		expect(result.text).not.toContain("@secret");
+		expect(result.text).not.toContain("several boxes");
+	});
+
+	test("a visible case variant is offered when another variant is hidden", async () => {
+		const env = await setup();
+		add(env, {
+			box: "npm/Mean",
+			status: "local-only",
+			reason: "context",
+			workspaceDir: "/somewhere/else",
+		});
+		add(env, { box: "npm/mean" });
+		expect<unknown>(await look(env, "MEAN")).toEqual({
+			text: several("MEAN", ["npm/mean"]),
+			exit: 0,
+		});
+	});
+
+	test("a name that fails the charset gate is never echoed, case variants or not", async () => {
+		const env = await setup();
+		add(env, { box: "npm/mean" });
+		for (const name of ["MEAN ", "ME;AN", `MEAN${ESC}`]) {
+			const result = await look(env, name);
+			expect(result.exit).toBe(2);
+			expect(result.text).not.toContain("MEAN");
+			expect(result.text).not.toContain("several boxes");
+		}
+	});
+});
+
 describe("failures", () => {
 	test("a throw from the store maps to exit 3 with one fixed line", async () => {
 		const env = await setup();

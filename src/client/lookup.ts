@@ -6,6 +6,7 @@
 
 import { canonicalise, ecosystemOf, isCanonical } from "../core/address.ts";
 import { detectInstalled } from "../core/detect.ts";
+import { foldText } from "../core/fold.ts";
 import { LIMITS } from "../core/limits.ts";
 import type { NoteContent } from "../core/note.ts";
 import { cleanText, prepareDraft } from "../core/note.ts";
@@ -149,10 +150,26 @@ async function lookup(
 		// a bare name: a stored box is a candidate only when a note of it shows from here, so the
 		// name of a box known only from a hidden note is not given away
 		const name = args.target;
-		const matches = store
-			.boxes()
+		const boxes = store.boxes();
+		const shown = (candidate: string): boolean =>
+			visibleNotes(store, candidate, ws).length > 0;
+		let matches = boxes
 			.filter((candidate) => lastSegment(candidate) === name)
-			.filter((candidate) => visibleNotes(store, candidate, ws).length > 0);
+			.filter(shown);
+		let byCase = false;
+		if (matches.length === 0) {
+			byCase = true;
+			// 6.2 rule 7: a bare npm name in the wrong case is offered the npm boxes that differ
+			// only by case; one is offered too, because the client never picks
+			const folded = foldText(name);
+			matches = boxes
+				.filter(
+					(candidate) =>
+						candidate.startsWith("npm/") &&
+						foldText(lastSegment(candidate)) === folded,
+				)
+				.filter(shown);
+		}
 		const [only, second] = matches;
 		if (only === undefined) {
 			const offered = firstAddress(name);
@@ -166,7 +183,7 @@ async function lookup(
 				exit: 0,
 			};
 		}
-		if (second !== undefined) {
+		if (second !== undefined || byCase) {
 			return {
 				text: [
 					`several boxes match "${name}": ${matches.join(", ")}; run again with one of them`,
