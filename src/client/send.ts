@@ -15,11 +15,9 @@ import { scanContext, workspaceFacts } from "./context.ts";
 import { draftId, fixedBytes } from "./fixed.ts";
 import { shellQuote, showPath } from "./paths.ts";
 import { type Decision, decide, stricter } from "./policy-file.ts";
+import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { type NewNote, type Store, statusLabel } from "./store.ts";
-
-// plan 2c moves this to cli.ts as COMMAND_NAME; until then the Surface text is the same
-const COMMAND = "aimailbox";
 
 const DRAFT_ID = /^[0-9a-f]{16}$/;
 const BAD_ID = "a draft id is 16 lowercase hexadecimal characters";
@@ -217,7 +215,7 @@ async function send(
 			`saved on this machine as L${n} (${statusLabel("pending", "policy")}), in its fixed form. This client version cannot publish; the note waits on this machine.`,
 			quoted === undefined
 				? NO_COMMAND
-				: `so that later sends from here are accepted, the human can run, at an interactive terminal (an agent must not run this): ${COMMAND} policy allow ${quoted}`,
+				: `so that later sends from here are accepted, the human can run, at an interactive terminal (an agent must not run this): ${COMMAND_NAME} policy allow ${quoted}`,
 			...problemLine,
 		];
 	}

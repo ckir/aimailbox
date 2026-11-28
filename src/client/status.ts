@@ -5,6 +5,7 @@
 import { workspaceFacts } from "./context.ts";
 import { policyPath, showPath, storePath } from "./paths.ts";
 import { decide, loadPolicy } from "./policy-file.ts";
+import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import type { Store } from "./store.ts";
 
@@ -54,7 +55,7 @@ async function status(seam: Seam, store: Store): Promise<CommandResult> {
 	const counts = store.counts();
 
 	const lines = [
-		"aimailbox status (local only; not connected)",
+		`${COMMAND_NAME} status (local only; not connected)`,
 		`store: ${showPath(storeFile)} (format ${store.formatVersion})`,
 		`policy: ${showPath(policyFile)} (${rules})${problemText}`,
 		`this directory: ${showPath(ws.callDir)}; workspace: ${showPath(ws.workspaceDir)}`,

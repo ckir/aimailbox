@@ -13,12 +13,10 @@ import { cleanText, prepareDraft } from "../core/note.ts";
 import { type Workspace, workspaceFacts } from "./context.ts";
 import { visibleFrom } from "./draft.ts";
 import { fixedBytes } from "./fixed.ts";
+import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { type NoteRow, type Store, statusLabel } from "./store.ts";
 import { readWorkspaceFiles } from "./workspace-files.ts";
-
-// plan 2c moves this to cli.ts as COMMAND_NAME; until then the Surface text is the same
-const COMMAND = "aimailbox";
 
 const LOOKUP_FAILED =
 	"the client failed while listing notes; nothing was changed.";
@@ -178,7 +176,7 @@ async function lookup(
 					`no box known for "${name}"; give an address: npm/${name}, cargo/${name}, pypi/${name}, go/<module> or tool/<host>/<path>`,
 					...(offered === undefined
 						? []
-						: [`next: ${COMMAND} lookup ${offered}`]),
+						: [`next: ${COMMAND_NAME} lookup ${offered}`]),
 				].join("\n"),
 				exit: 0,
 			};
@@ -187,7 +185,7 @@ async function lookup(
 			return {
 				text: [
 					`several boxes match "${name}": ${matches.join(", ")}; run again with one of them`,
-					`next: ${COMMAND} lookup ${only}`,
+					`next: ${COMMAND_NAME} lookup ${only}`,
 				].join("\n"),
 				exit: 0,
 			};
@@ -229,7 +227,7 @@ async function lookup(
 		);
 		if (notes.length > end) {
 			block.push(
-				`${notes.length - end} more not shown; next group: ${COMMAND} lookup ${box} --group ${group + 1}`,
+				`${notes.length - end} more not shown; next group: ${COMMAND_NAME} lookup ${box} --group ${group + 1}`,
 			);
 		}
 	}
@@ -240,7 +238,7 @@ async function lookup(
 			installedLine,
 			...block,
 			MAILBOX_LINE,
-			`next: ${COMMAND} draft ${box} <problem|question> --file <draft.json>   (run without input to see the fields)`,
+			`next: ${COMMAND_NAME} draft ${box} <problem|question> --file <draft.json>   (run without input to see the fields)`,
 		].join("\n"),
 		exit: 0,
 	};

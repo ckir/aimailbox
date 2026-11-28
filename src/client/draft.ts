@@ -25,11 +25,9 @@ import { stripForbidden } from "../core/text.ts";
 import { scanContext, type Workspace, workspaceFacts } from "./context.ts";
 import { draftId, fixedBytes } from "./fixed.ts";
 import { resolvePath, showPath } from "./paths.ts";
+import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { type NoteRow, type Store, statusLabel } from "./store.ts";
-
-// plan 2c moves this to cli.ts as COMMAND_NAME; until then the Surface text is the same
-const COMMAND = "aimailbox";
 
 type Field = (typeof TEXT_FIELD_ORDER)[number];
 
@@ -272,7 +270,7 @@ async function draft(
 			"this machine's notes in this box:",
 			...(notes.length === 0 ? ["  (none)"] : notes),
 			"mailbox matches: none (this client is not connected)",
-			`next: ${COMMAND} send ${id}`,
+			`next: ${COMMAND_NAME} send ${id}`,
 		];
 		return { text: `${head.join("\n")}\n${bytes}${tail.join("\n")}`, exit: 0 };
 	};
