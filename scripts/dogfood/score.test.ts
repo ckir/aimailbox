@@ -1481,6 +1481,17 @@ describe("calls mentioning aimailbox but not counted, by session (capstone open 
 						claudeBash("env aimailbox lookup y"),
 					),
 				),
+				// capstone R3-3: a session with no such call must not raise the session count
+				analyseSession(
+					"claude",
+					"s3-clean",
+					transcript(claudeBash("aimailbox lookup x"), claudeBash("ls")),
+				),
+				analyseSession(
+					"agy",
+					`bad${String.fromCharCode(27)}id`,
+					transcript(agyShell("env aimailbox lookup z")),
+				),
 			],
 			excludedByDirectory: 0,
 			excludedByResults: 0,
@@ -1490,10 +1501,65 @@ describe("calls mentioning aimailbox but not counted, by session (capstone open 
 		});
 		expect<boolean>(
 			natural.includes(
-				"calls mentioning aimailbox but not counted: 3 in 2 sessions\n",
+				"calls mentioning aimailbox but not counted: 4 in 3 sessions\n",
+			),
+		).toBe(true);
+		// and the natural report lists those sessions by id, as the synthetic one does
+		const start = natural.indexOf(
+			"sessions with calls mentioning aimailbox but not counted (harness, session id, calls):\n",
+		);
+		expect<number>(start >= 0 ? 1 : 0).toBe(1);
+		const list = natural.slice(start).split("\n").slice(1, 4);
+		expect<string[]>(list).toEqual([
+			"  claude s1: 1",
+			"  claude s2: 2",
+			"  agy <unprintable>: 1",
+		]);
+		// s3-clean has a counted lookup (so it is in the lookup list) but no uncounted call
+		expect<boolean>(natural.slice(start).includes("s3-clean")).toBe(false);
+		expect<boolean>(natural.includes(String.fromCharCode(27))).toBe(false);
+	});
+
+	test("the natural list says none when there is no such call", () => {
+		const natural = naturalReport({
+			since: "2026-11-29T00:00:00.000Z",
+			sessions: [analyseSession("claude", "s1", transcript(claudeBash("ls")))],
+			excludedByDirectory: 0,
+			excludedByResults: 0,
+			beforeSince: 0,
+			unreadableFiles: 0,
+			noWorkingDirectory: { agy: 0, claude: 0 },
+		});
+		expect<boolean>(
+			natural.includes(
+				"calls mentioning aimailbox but not counted: 0 in 0 sessions\n",
+			),
+		).toBe(true);
+		expect<boolean>(
+			natural.includes(
+				"sessions with calls mentioning aimailbox but not counted (harness, session id, calls):\n  none\n",
 			),
 		).toBe(true);
 	});
+});
+
+describe("a working directory must be a non-empty absolute path (capstone R3-2)", () => {
+	for (const cwd of ["", "relative/dir", "."]) {
+		test(`cwd ${JSON.stringify(cwd)} is no working directory`, () => {
+			const facts = claudeFacts(
+				transcript(
+					claudeBash("aimailbox lookup x", { cwd }),
+					claudeBash("ls", { cwd: "/work/later" }),
+				),
+			);
+			// the first usable cwd counts; the bad one is skipped
+			expect<string | undefined>(facts.cwd).toBe("/work/later");
+			const only = claudeFacts(
+				transcript(claudeBash("aimailbox lookup x", { cwd })),
+			);
+			expect<string | undefined>(only.cwd).toBe(undefined);
+		});
+	}
 });
 
 describe("natural mode and sessions with no working directory (capstone R2-3)", () => {
@@ -1544,6 +1610,43 @@ describe("natural mode and sessions with no working directory (capstone R2-3)", 
 			out.stdout.includes(
 				"sessions with no working directory, so not subject to --exclude-root: 2 agy, 0 claude\n",
 			),
+		).toBe(true);
+	});
+
+	test("a Claude session with an empty cwd is not excluded by directory: it counts as having no working directory (capstone R3-2)", () => {
+		const recent = new Date("2026-11-29T12:00:00.000Z");
+		const folder = join(home, ".claude", "projects", "-w");
+		mkdirSync(folder, { recursive: true });
+		const file = join(folder, "claude-natural-empty-cwd.jsonl");
+		writeFileSync(
+			file,
+			transcript(claudeBash("aimailbox lookup x", { cwd: "" })),
+		);
+		utimesSync(file, recent, recent);
+		const results = join(root, "results.jsonl");
+		writeFileSync(results, "");
+		const out = scoreMain(
+			[
+				"natural",
+				"--since",
+				"2026-11-29T00:00:00Z",
+				// the scorer's own working directory, where "" would resolve to
+				"--exclude-root",
+				process.cwd(),
+				"--results",
+				results,
+			],
+			{ home },
+		);
+		expect<number>(out.exit).toBe(0);
+		expect<boolean>(out.stdout.includes("claude-natural-empty-cwd")).toBe(true);
+		expect<boolean>(
+			out.stdout.includes(
+				"sessions with no working directory, so not subject to --exclude-root: 0 agy, 1 claude\n",
+			),
+		).toBe(true);
+		expect<boolean>(
+			out.stdout.includes("0 under the excluded directories"),
 		).toBe(true);
 	});
 });

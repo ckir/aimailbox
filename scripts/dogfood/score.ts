@@ -412,7 +412,14 @@ export function analyseSession(
 			facts.skippedLines++;
 			continue;
 		}
-		if (facts.cwd === undefined && typeof parsed.cwd === "string") {
+		// capstone R3-2: only a non-empty absolute path is a working directory; "" would resolve
+		// to the scorer's own directory in isUnder
+		if (
+			facts.cwd === undefined &&
+			typeof parsed.cwd === "string" &&
+			parsed.cwd.length > 0 &&
+			isAbsolute(parsed.cwd)
+		) {
 			facts.cwd = parsed.cwd;
 		}
 
@@ -744,6 +751,19 @@ export function naturalReport(input: NaturalInput): string {
 		out.push(`  ${facts.harness} ${safe(facts.sessionId)}: ${lineList(facts)}`);
 	}
 	if (!any) out.push("  none");
+	// capstone R3-3: the sessions behind the uncounted mentions, as in the synthetic report
+	out.push(
+		"sessions with calls mentioning aimailbox but not counted (harness, session id, calls):",
+	);
+	let anyMentioned = false;
+	for (const { facts, mentionedNotCounted } of input.sessions) {
+		if (mentionedNotCounted === 0) continue;
+		anyMentioned = true;
+		out.push(
+			`  ${facts.harness} ${safe(facts.sessionId)}: ${mentionedNotCounted}`,
+		);
+	}
+	if (!anyMentioned) out.push("  none");
 	return `${out.join("\n")}\n`;
 }
 
