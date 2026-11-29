@@ -37,7 +37,7 @@ launcher is found exactly when `<home>/.local/bin` is in the PATH the harness wa
 
 ## F5 A changed `CLAUDE_CONFIG_DIR` and the credentials: MEASURED
 
-`CLAUDE_CONFIG_DIR` set to an empty directory gives `is_error: true`, result "Not logged in": the credentials live in the configuration
+`CLAUDE_CONFIG_DIR` set to an empty directory gives exit code 1 AND JSON on standard output with `is_error: true`, result "Not logged in" (so a failed session has non-empty standard output; the exit code is not enough on its own to tell the harness failed from the agent finishing): the credentials live in the configuration
 directory. So setup's `CLAUDE_CONFIG_DIR` support is right, and a throwaway configuration directory is not a way to run the suite.
 
 ## F6 An `agy` configuration-directory variable: UNRESOLVED (names only)
@@ -108,7 +108,7 @@ an overlay; its transcript and conversation directories replaced by scratch dire
 `PATH`, `HOME` and `LANG` set.
 
 ```ts
-// SANDBOX_BINDS: measured for Claude Code on 2026-11-29. The agy entries are NOT final (F9, options above).
+// SANDBOX_BINDS_COMMON: measured for Claude Code on 2026-11-29; the agy additions are in the F9 addendum (private keyring).
 export const SANDBOX_BINDS_COMMON = [
 	{ kind: "ro-bind", src: "/usr", dest: "/usr" },
 	{ kind: "symlink", src: "usr/bin", dest: "/bin" },
@@ -193,6 +193,14 @@ export const AGY_RESUME_ARGS = [
 
 The result wording of a denied call and of command-not-found was NOT observed in a transcript; the scorer's labels are heuristics.
 
+## F15 A symlinked bind source is followed by bwrap, and `--bind` makes it writable: MEASURED
+
+With `bwrap ... --bind <scratch>/linked /mnt-x` where `<scratch>/linked` is a symlink to a host directory, the sandbox saw that host directory at `/mnt-x` and wrote a file into it. So any bind source that a sandboxed process could replace with a symlink (it lives in a directory the sandbox can write) is an escape on the NEXT sandbox start. Only the session's own work directory and fixed state directories may be bound writable; bind sources must be `lstat`-checked as real directories (not links) before every bwrap start.
+
+## F16 The checkout needs only `src` and `tsconfig.json` in the sandbox: MEASURED
+
+`bun --no-env-file --config=/dev/null --tsconfig-override=<checkout>/tsconfig.json run <checkout>/src/client/main.ts status` ran inside a sandbox with only `<checkout>/src` and `<checkout>/tsconfig.json` bound read-only (the rest of the checkout, including `docs/`, absent). Bind those two, not the checkout.
+
 ## F13 Killing the sandbox kills what runs in it only with `--die-with-parent`: MEASURED
 
 `bwrap ... --unshare-all -- sh -c 'sleep N'` with the outer `bwrap` process killed with SIGKILL: the inner `sleep` survived (an orphan inside
@@ -203,7 +211,7 @@ process was gone. So every sandbox command line starts with `--die-with-parent`,
 
 `claude --version` prints `2.1.332 (Claude Code)` and `agy --version` prints `1.5.19`; both run inside the sandbox without a login and
 without a model call. `agy --help` lists `--print-timeout` ("optional time limit for print mode; 0 waits until the turn completes"): use it
-for `agy` sessions as well as the outer timeout (there is no turn-limit flag for `agy`).
+for `agy` sessions as well as the outer timeout (there is no turn-limit flag for `agy`). The value is a Go duration and the unit is REQUIRED: `--print-timeout 540` is rejected ("missing unit in duration"), `--print-timeout 540s` works (measured 2026-11-29).
 
 ## F11 The quota or login stop signature: NOT OBSERVED
 
