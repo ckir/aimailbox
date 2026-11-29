@@ -1136,6 +1136,23 @@ describe("a path that should be a directory but is not one (capstone AB-2, SC-1)
 		});
 	}
 
+	test("the policy directory as a symlink loop is refused like the other items, in the dry run and the real run alike (capstone R3-1)", async () => {
+		const p = place();
+		bothHarnesses(p);
+		fs.symlinkSync(`${p.dir}/loop-b`, `${p.dir}/loop-a`);
+		fs.symlinkSync(`${p.dir}/loop-a`, `${p.dir}/loop-b`);
+		const env = { PATH: p.bin, AIMAILBOX_CONFIG_DIR: `${p.dir}/loop-a` };
+		const r = await both(p, {}, { env });
+		expect<unknown>(r.real).toEqual(r.dry);
+		expect<unknown>(r.real).toContain(
+			`policy ${p.dir}/loop-a/policy.json: refused (not a file setup owns)`,
+		);
+		expect<unknown>(r.real).toContain(
+			`next: move or remove ${p.dir}/loop-a, then run setup again`,
+		);
+		expect<unknown>(r.exits).toEqual([1, 1]);
+	});
+
 	test("the policy directory as a symlink to a directory is used: the policy is created there", async () => {
 		const p = place();
 		fs.mkdirSync(`${p.dir}/real-config`);

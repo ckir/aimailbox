@@ -8,6 +8,7 @@ import {
 	removeManaged,
 	writeManaged,
 } from "./install-files.ts";
+import { NotARegularFile, type Seam } from "./seam.ts";
 import { testSeam } from "./testing.ts";
 
 const OWN_LINE = "<!-- test: owned -->";
@@ -502,6 +503,40 @@ describe("removeManaged", () => {
 			},
 		);
 	}
+
+	test("a remove that throws NotARegularFile (a swap between the check and the unlink) is refused; any other throw propagates (capstone OQ1)", async () => {
+		for (const [thrown, refused] of [
+			[new NotARegularFile(), true],
+			[
+				Object.assign(new Error("permission denied"), { code: "EACCES" }),
+				false,
+			],
+			[new Error("not a regular file"), false],
+		] as const) {
+			const ctx = context("one");
+			const base = testSeam(root);
+			await writeManaged(base, ctx.file, false);
+			const failing: Seam = {
+				...base,
+				fs: {
+					...base.fs,
+					async remove() {
+						throw thrown;
+					},
+				},
+			};
+			if (refused) {
+				expect<unknown>(await removeManaged(failing, ctx.file, false)).toBe(
+					REFUSED,
+				);
+			} else {
+				await expect(removeManaged(failing, ctx.file, false)).rejects.toBe(
+					thrown,
+				);
+			}
+			expect<unknown>(fs.existsSync(fileOf(ctx))).toBe(true);
+		}
+	});
 
 	test("a removed file is absent the second time", async () => {
 		const ctx = context("one");

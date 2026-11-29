@@ -1,7 +1,7 @@
 // The engine for a file setup owns: create it, update it, remove it, and refuse anything
 // that is not a regular file carrying the owner's marker. It knows nothing of any harness.
 
-import type { Seam } from "./seam.ts";
+import { NotARegularFile, type Seam } from "./seam.ts";
 
 /** The most of an existing file that is read to decide whether it is ours. */
 const READ_CAP = 65536;
@@ -138,8 +138,11 @@ export async function removeManaged(
 	if (dryRun) return "would remove";
 	try {
 		await seam.fs.remove(file.path);
-	} catch {
-		return REFUSED;
+	} catch (error) {
+		// capstone OQ1: only a non-file swapped in since the check is a refusal; any other throw
+		// (EACCES, EROFS, a race that removed it) propagates, so the run stops at this item
+		if (error instanceof NotARegularFile) return REFUSED;
+		throw error;
 	}
 	return "removed";
 }

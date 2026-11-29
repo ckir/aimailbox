@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { LIMITS } from "../core/limits.ts";
 import { NO_HOME } from "./paths.ts";
 import { agyRuleText, claudeRuleText } from "./rule-files.ts";
-import type { Runtime, Seam } from "./seam.ts";
+import { NotARegularFile, type Runtime, type Seam } from "./seam.ts";
 import { runSetup } from "./setup.ts";
 import { type DraftRow, type NewNote, openStore } from "./store.ts";
 import { TEST_NOW, type TestSeam, testSeam } from "./testing.ts";
@@ -639,13 +639,14 @@ describe("the harness choice and the launcher", () => {
 		const p = place();
 		await installed(p);
 		const base = seamFor(p);
-		// a removal that fails: every rule file is refused and stays, so both remain
+		// a removal that finds a non-file swapped in (the seam's NotARegularFile): every rule file is
+		// refused and stays, so both remain (capstone OQ1: only that throw is a refusal)
 		const stuck: Seam = {
 			...base,
 			fs: {
 				...base.fs,
 				remove: async () => {
-					throw new Error("not a regular file");
+					throw new NotARegularFile();
 				},
 			},
 		};
@@ -1126,6 +1127,86 @@ describe("no home", () => {
 			{ ...FULL, harness: "agy" },
 		);
 		expect<unknown>(result).toEqual({ text: NO_HOME, exit: 3 });
+	});
+});
+
+describe("a remove that fails for another reason stops at the item (capstone OQ1, errata 7)", () => {
+	const isRoot = process.getuid?.() === 0;
+	if (isRoot) {
+		console.log(
+			"SKIPPED: the unwritable-directory uninstall tests, because root can write a mode 0500 directory",
+		);
+	}
+
+	test.skipIf(isRoot)(
+		"an own rule file in an unwritable rules directory (mode 0500): stopped at rule (claude), exit 3, the file stays",
+		async () => {
+			const p = place();
+			await installed(p);
+			const rules = path.dirname(p.claudeRule);
+			fs.chmodSync(rules, 0o500);
+			try {
+				const result = await runUninstall(seamFor(p), FULL);
+				expect<unknown>(lines(result.text)).toEqual([
+					"stopped at rule (claude): the client failed; the items above were done; run it again after fixing the cause",
+				]);
+				expect<unknown>(result.exit).toBe(3);
+				expect<unknown>(fs.readFileSync(p.claudeRule, "utf8")).toBe(
+					claudeRuleText(),
+				);
+				expect<unknown>(exists(p.agyRule)).toBe(true);
+				expect<unknown>(exists(p.launcher)).toBe(true);
+			} finally {
+				fs.chmodSync(rules, 0o755);
+			}
+		},
+	);
+
+	test.skipIf(isRoot)(
+		"a store in an unwritable state directory (mode 0500): the items before it are done, then stopped at store, exit 3",
+		async () => {
+			const p = place();
+			await installed(p);
+			await makeStore(p, { pending: 1, local: 0, drafts: 0 });
+			fs.rmSync(p.journal, { force: true });
+			fs.chmodSync(p.data, 0o500);
+			try {
+				const result = await runUninstall(seamFor(p), {
+					...FULL,
+					harness: "none",
+					store: true,
+				});
+				expect<unknown>(lines(result.text)).toEqual([
+					`launcher ${p.launcher}: kept (--harness none)`,
+					`policy ${p.policy}: kept`,
+					"stopped at store: the client failed; the items above were done; run it again after fixing the cause",
+				]);
+				expect<unknown>(result.exit).toBe(3);
+				expect<unknown>(exists(p.store)).toBe(true);
+			} finally {
+				fs.chmodSync(p.data, 0o700);
+			}
+		},
+	);
+
+	test("a remove that throws a plain error (not NotARegularFile) stops instead of reporting a refusal", async () => {
+		const p = place();
+		await installed(p);
+		const base = seamFor(p);
+		const failing: Seam = {
+			...base,
+			fs: {
+				...base.fs,
+				remove: async () => {
+					throw new Error("not a regular file");
+				},
+			},
+		};
+		const result = await runUninstall(failing, FULL);
+		expect<unknown>(lines(result.text)).toEqual([
+			"stopped at rule (claude): the client failed; the items above were done; run it again after fixing the cause",
+		]);
+		expect<unknown>(result.exit).toBe(3);
 	});
 });
 

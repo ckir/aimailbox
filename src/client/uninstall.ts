@@ -18,7 +18,7 @@ import {
 import { isOwnLauncher } from "./launcher.ts";
 import { binDir, NO_HOME, policyPath, showPath, storePath } from "./paths.ts";
 import { countPolicyRules } from "./policy-file.ts";
-import type { CommandResult, Seam } from "./seam.ts";
+import { type CommandResult, NotARegularFile, type Seam } from "./seam.ts";
 import { countStore } from "./store.ts";
 
 export type UninstallOptions = {
@@ -90,8 +90,10 @@ async function removeFile(
 	if (dryRun) return `would remove${suffix}`;
 	try {
 		await seam.fs.remove(file);
-	} catch {
-		return NOT_A_FILE;
+	} catch (error) {
+		// capstone OQ1: only a non-file swapped in since the check is a refusal; anything else stops
+		if (error instanceof NotARegularFile) return NOT_A_FILE;
+		throw error;
 	}
 	return `removed${suffix}`;
 }

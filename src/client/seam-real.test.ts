@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { NotARegularFile } from "./seam.ts";
 import { makeReadStdin, realFs, realGit, realSeam } from "./seam-real.ts";
 
 let root = "";
@@ -352,6 +353,49 @@ describe("realFs.kind and realFs.remove", () => {
 		const base = dir();
 		await expect(realFs.remove(path.join(base, "none"))).rejects.toThrow();
 	});
+
+	test("remove throws NotARegularFile for a link, a directory and a FIFO, and nothing else (capstone OQ1)", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "target"), "x");
+		fs.symlinkSync(path.join(base, "target"), path.join(base, "link"));
+		fs.mkdirSync(path.join(base, "sub"));
+		for (const name of ["link", "sub"]) {
+			const thrown = await realFs.remove(path.join(base, name)).catch((e) => e);
+			expect<unknown>(thrown instanceof NotARegularFile).toBe(true);
+		}
+		const missing = await realFs
+			.remove(path.join(base, "none"))
+			.catch((e) => e);
+		expect<unknown>(missing instanceof Error).toBe(true);
+		expect<unknown>(missing instanceof NotARegularFile).toBe(false);
+	});
+
+	const isRoot = process.getuid?.() === 0;
+	if (isRoot) {
+		console.log(
+			"SKIPPED: the unwritable-directory remove test, because root can write a mode 0500 directory",
+		);
+	}
+	test.skipIf(isRoot)(
+		"remove in an unwritable directory (mode 0500) throws an error that is not NotARegularFile, and the file stays",
+		async () => {
+			const base = dir();
+			const locked = path.join(base, "locked");
+			fs.mkdirSync(locked);
+			fs.writeFileSync(path.join(locked, "file"), "x");
+			fs.chmodSync(locked, 0o500);
+			try {
+				const thrown = await realFs
+					.remove(path.join(locked, "file"))
+					.catch((e) => e);
+				expect<unknown>(thrown instanceof Error).toBe(true);
+				expect<unknown>(thrown instanceof NotARegularFile).toBe(false);
+				expect<unknown>(fs.existsSync(path.join(locked, "file"))).toBe(true);
+			} finally {
+				fs.chmodSync(locked, 0o700);
+			}
+		},
+	);
 });
 
 describe("realSeam.runtime", () => {

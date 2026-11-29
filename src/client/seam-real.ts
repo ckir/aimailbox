@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { LIMITS } from "../core/limits.ts";
-import type { EntryKind, Seam } from "./seam.ts";
+import { type EntryKind, NotARegularFile, type Seam } from "./seam.ts";
 
 const fsp = fs.promises;
 
@@ -210,7 +210,7 @@ export const realFs: Seam["fs"] = {
 	async remove(file) {
 		// lstat, so a link is seen as a link; a missing path throws from here
 		const info = await fsp.lstat(file);
-		if (!info.isFile()) throw new Error("not a regular file");
+		if (!info.isFile()) throw new NotARegularFile();
 		await fsp.unlink(file);
 	},
 

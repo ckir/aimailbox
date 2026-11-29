@@ -80,12 +80,13 @@ async function policyFile(
 	file: string,
 	dryRun: boolean,
 ): Promise<Outcome> {
-	if (await seam.fs.entryExists(file))
-		return { outcome: "unchanged", at: file };
 	// capstone R2-1: a policy directory (or an ancestor) that is not a directory refuses the
-	// policy in a dry run and a real run alike; the real run's mkdirp would throw there
+	// policy in a dry run and a real run alike; the real run's mkdirp would throw there. It comes
+	// first (R3-1): with a symlink loop as the directory, entryExists would throw ELOOP.
 	const block = await blockingAncestor(seam, dirname(file));
 	if (block !== undefined) return { outcome: NOT_OURS, at: block };
+	if (await seam.fs.entryExists(file))
+		return { outcome: "unchanged", at: file };
 	if (dryRun) return { outcome: "would create", at: file };
 	await seam.fs.mkdirp(dirname(file), 0o700);
 	await seam.fs.writeTextAtomic(

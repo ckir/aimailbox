@@ -4,6 +4,18 @@
 
 export type CommandResult = { text: string; exit: 0 | 1 | 2 | 3 };
 
+/**
+ * What `fs.remove` throws for a symbolic link, a directory or a FIFO at the path (also one swapped
+ * in between a caller's check and the unlink). Only this is a refusal for a caller (capstone OQ1);
+ * any other throw (EACCES, EROFS, EBUSY, a missing path) is a failure of the client.
+ */
+export class NotARegularFile extends Error {
+	constructor() {
+		super("not a regular file");
+		this.name = "NotARegularFile";
+	}
+}
+
 /** What `fs.kind` reports about an entry, without following a symbolic link. */
 export type EntryKind = "missing" | "file" | "directory" | "symlink" | "other";
 
@@ -59,8 +71,9 @@ export type Seam = {
 		 */
 		kind(path: string): Promise<EntryKind>;
 		/**
-		 * Removes a regular file and nothing else. THROWS `Error("not a regular file")` for a
-		 * symbolic link, a directory or a FIFO, and then does nothing; a missing path throws too.
+		 * Removes a regular file and nothing else. THROWS `NotARegularFile` for a symbolic link, a
+		 * directory or a FIFO, and then does nothing; any other failure (a missing path, EACCES,
+		 * EROFS) throws the underlying error, which callers do not take for a refusal.
 		 */
 		remove(path: string): Promise<void>;
 	};
