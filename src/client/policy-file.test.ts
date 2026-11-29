@@ -9,6 +9,7 @@ import { showPath } from "./paths.ts";
 import type { Decision } from "./policy-file.ts";
 import {
 	allowDirectory,
+	countPolicyRules,
 	decide,
 	isVetoed,
 	loadPolicy,
@@ -1266,5 +1267,56 @@ describe("wouldAllow", () => {
 		expect<unknown>(
 			await wouldAllow(env.seam, [place(env.work)], env.work),
 		).toBe(false);
+	});
+});
+
+describe("countPolicyRules", () => {
+	const two = [
+		{ directory: "/work", mode: "allow" },
+		{ remote: "github.com/acme/rtk", mode: "deny" },
+	];
+
+	test("no file: undefined", async () => {
+		const env = setup();
+		expect<unknown>(await countPolicyRules(env.seam, env.file)).toBe(undefined);
+	});
+
+	test("a valid policy with no rules: 0", async () => {
+		const env = setup();
+		writePolicy(env, policyOf([]));
+		expect<unknown>(await countPolicyRules(env.seam, env.file)).toBe(0);
+	});
+
+	test("a valid policy with three rules: 3", async () => {
+		const env = setup();
+		writePolicy(
+			env,
+			policyOf([...two, { directory: "/other", mode: "confirm-each" }]),
+		);
+		expect<unknown>(await countPolicyRules(env.seam, env.file)).toBe(3);
+	});
+
+	test("not JSON: undefined", async () => {
+		const env = setup();
+		writeFile(env.file, "{ not json");
+		expect<unknown>(await countPolicyRules(env.seam, env.file)).toBe(undefined);
+	});
+
+	test("JSON that readPolicy refuses: undefined", async () => {
+		const env = setup();
+		writePolicy(env, policyOf([{ directory: "relative", mode: "allow" }]));
+		expect<unknown>(await countPolicyRules(env.seam, env.file)).toBe(undefined);
+	});
+
+	test("too long: undefined", async () => {
+		const env = setup();
+		writeFile(env.file, " ".repeat(LIMITS.policyFileBytes + 1));
+		expect<unknown>(await countPolicyRules(env.seam, env.file)).toBe(undefined);
+	});
+
+	test("a directory at the path: undefined", async () => {
+		const env = setup();
+		fs.mkdirSync(env.file, { recursive: true });
+		expect<unknown>(await countPolicyRules(env.seam, env.file)).toBe(undefined);
 	});
 });

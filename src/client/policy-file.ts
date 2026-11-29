@@ -71,6 +71,18 @@ async function readStored(seam: Seam, file: string): Promise<Stored> {
 	return { state: "ok", policy: read.value };
 }
 
+/**
+ * How many rules the file at `file` holds, when it reads and validates; undefined when it is
+ * missing, too long, not JSON text or refused by `readPolicy`. Never throws.
+ */
+export async function countPolicyRules(
+	seam: Seam,
+	file: string,
+): Promise<number | undefined> {
+	const stored = await readStored(seam, file);
+	return stored.state === "ok" ? stored.policy.rules.length : undefined;
+}
+
 /** The policy with every `directory` rule put through `resolvePath`; a `remote` rule is left as stored. Throws when the file system cannot answer. */
 async function resolveRules(seam: Seam, policy: Policy): Promise<Policy> {
 	const rules: PolicyEntry[] = [];
