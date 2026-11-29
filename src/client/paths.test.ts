@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	binDir,
 	configDir,
 	dataDir,
 	policyPath,
@@ -118,6 +119,58 @@ describe("policyPath and storePath", () => {
 		const s = testSeam(root, { env: {}, homeDir: "" });
 		expect<unknown>(policyPath(s)).toBeUndefined();
 		expect<unknown>(storePath(s)).toBeUndefined();
+	});
+});
+
+describe("binDir", () => {
+	test("AIMAILBOX_BIN_DIR when set, then <home>/.local/bin", () => {
+		const own = testSeam(root, {
+			env: { AIMAILBOX_BIN_DIR: "/b/own" },
+			homeDir: "/h",
+		});
+		expect<unknown>(binDir(own)).toBe("/b/own");
+		const home = testSeam(root, { env: {}, homeDir: "/h" });
+		expect<unknown>(binDir(home)).toBe("/h/.local/bin");
+	});
+
+	test("an empty or relative AIMAILBOX_BIN_DIR is ignored", () => {
+		const empty = testSeam(root, {
+			env: { AIMAILBOX_BIN_DIR: "" },
+			homeDir: "/h",
+		});
+		expect<unknown>(binDir(empty)).toBe("/h/.local/bin");
+		const relative = testSeam(root, {
+			env: { AIMAILBOX_BIN_DIR: "rel/bin" },
+			homeDir: "/h",
+		});
+		expect<unknown>(binDir(relative)).toBe("/h/.local/bin");
+	});
+
+	test("trailing slashes are stripped from the variable and from the home", () => {
+		const own = testSeam(root, {
+			env: { AIMAILBOX_BIN_DIR: "/b/own///" },
+			homeDir: "/h",
+		});
+		expect<unknown>(binDir(own)).toBe("/b/own");
+		const home = testSeam(root, { env: {}, homeDir: "/h//" });
+		expect<unknown>(binDir(home)).toBe("/h/.local/bin");
+	});
+
+	test("undefined with no variable and an empty or relative home", () => {
+		expect<unknown>(
+			binDir(testSeam(root, { env: {}, homeDir: "" })),
+		).toBeUndefined();
+		expect<unknown>(
+			binDir(testSeam(root, { env: {}, homeDir: "rel" })),
+		).toBeUndefined();
+	});
+
+	test("the variable still applies with no home", () => {
+		const s = testSeam(root, {
+			env: { AIMAILBOX_BIN_DIR: "/b/own" },
+			homeDir: "",
+		});
+		expect<unknown>(binDir(s)).toBe("/b/own");
 	});
 });
 

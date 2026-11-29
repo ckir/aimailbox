@@ -4,12 +4,13 @@ import type { Seam } from "./seam.ts";
 export const NO_HOME =
 	"no home directory found; set AIMAILBOX_CONFIG_DIR and AIMAILBOX_DATA_DIR";
 
-const isAbsolute = (value: string): boolean => value.startsWith("/");
+export const isAbsolute = (value: string): boolean => value.startsWith("/");
 
-const stripSlashes = (value: string): string => value.replace(/\/+$/, "");
+export const stripSlashes = (value: string): string =>
+	value.replace(/\/+$/, "");
 
 /** A variable counts only when it is set, not empty and an absolute path. */
-function usable(seam: Seam, name: string): string | undefined {
+export function usable(seam: Seam, name: string): string | undefined {
 	const value = seam.env[name];
 	return value !== undefined && value !== "" && isAbsolute(value)
 		? value
@@ -56,6 +57,23 @@ export function dataDir(seam: Seam): string | undefined {
 export function policyPath(seam: Seam): string | undefined {
 	const dir = configDir(seam);
 	return dir === undefined ? undefined : `${stripSlashes(dir)}/policy.json`;
+}
+
+/**
+ * Where the launcher goes: `AIMAILBOX_BIN_DIR` when it counts, else `<home>/.local/bin`;
+ * undefined when neither applies. Trailing slashes are stripped.
+ */
+export function binDir(seam: Seam): string | undefined {
+	const own = usable(seam, "AIMAILBOX_BIN_DIR");
+	if (own !== undefined) return stripSlashes(own);
+	return underHome(seam, ".local/bin");
+}
+
+/** `<home>/<relative>`, or undefined when the home directory is empty or not absolute. */
+export function underHome(seam: Seam, relative: string): string | undefined {
+	const home = seam.os.homeDir();
+	if (home === "" || !isAbsolute(home)) return undefined;
+	return `${stripSlashes(home)}/${relative}`;
 }
 
 export function storePath(seam: Seam): string | undefined {
