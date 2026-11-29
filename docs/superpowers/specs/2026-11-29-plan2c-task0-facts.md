@@ -213,6 +213,17 @@ with it (`--die-with-parent`), and SIGKILL of the whole PROCESS GROUP (`setsid p
 sandbox is started as `pasta --config-net -- bwrap --die-with-parent ...` in its own process group and a timeout kills the group, not one pid.
 `pasta` must exist on the machine (refuse to run without it). Not measured: an interactive login (terminal attached) through `pasta`.
 
+### F17 addendum: pasta's DEFAULT port forwarding must be switched off (MEASURED by the Opus reviewer and re-measured by the controller)
+
+With `pasta --config-net --` alone, a listener on the HOST's `127.0.0.1` was reachable from inside the sandbox (`CONNECTED`), and a listener
+started inside the sandbox appeared on the host on all interfaces. The defaults forward ports both ways and map the gateway to the host's loopback.
+Measured fix: `pasta --config-net -t none -u none -T none -U 53 --no-map-gw --`: the host loopback listener is refused (`ConnectionRefusedError`),
+DNS still works (UDP 53 forwarded to the host resolver stub), and an HTTPS request to the model API host still reaches it; pasta prints a harmless
+"Couldn't get any nameserver address" warning. Also measured: SIGHUP of the runner (closing the owner's terminal) leaves a `setsid` sandbox running
+unless the runner handles SIGHUP and SIGQUIT and kills the group; a SIGKILL of the runner itself cannot be handled and leaves the sandbox running
+until the harness ends (Claude by `--max-turns`, agy by `--print-timeout`): a residual risk to state to the owner, with no mechanism found (`timeout`
+on this machine is uutils 0.10.0 and does not kill a process group).
+
 ## F13 Killing the sandbox kills what runs in it only with `--die-with-parent`: MEASURED
 
 `bwrap ... --unshare-all -- sh -c 'sleep N'` with the outer `bwrap` process killed with SIGKILL: the inner `sleep` survived (an orphan inside
