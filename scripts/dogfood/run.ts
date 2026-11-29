@@ -435,6 +435,37 @@ function shownName(name: string): string {
 	return `"${out}"`;
 }
 
+/**
+ * Final fix wave B1 (and capstone round 4 for the login step): the overlays expose every entry of
+ * these directories that is not masked, so the owner sees the names (never a content) before
+ * --yes. One line per overlay source, then the warning.
+ */
+function overlayListingLines(
+	home: string,
+	harnesses: readonly Harness[],
+	deps: Pick<RunDeps, "listDir">,
+): string[] {
+	const out: string[] = [];
+	for (const harness of harnesses) {
+		for (const { dir, masked } of overlayListings(home, harness)) {
+			const names = [...deps.listDir(dir)]
+				.sort()
+				.map((name) =>
+					masked.includes(name)
+						? `${shownName(name)} (masked)`
+						: shownName(name),
+				);
+			out.push(
+				`${harness} sandbox sees in ${dir} (names only): ${names.length > 0 ? names.join(", ") : "nothing listed (empty, missing or not readable)"}`,
+			);
+		}
+	}
+	out.push(
+		"warning: every name above that is not masked is readable by the agent in the sandbox (and by the owner's hooks that run there), including other tools' data and credentials; masked means replaced by a scratch directory of this run. Read this listing before --yes",
+	);
+	return out;
+}
+
 /** The rule file the host checks for a harness (the sandbox clears the environment: never CLAUDE_CONFIG_DIR). */
 function ruleFilePath(home: string, harness: Harness): string {
 	return harness === "claude"
@@ -511,25 +542,7 @@ export function printPlan(plan: Plan, deps: Pick<RunDeps, "listDir">): string {
 			);
 		}
 	}
-	// Final fix wave B1: the overlays expose every entry of these directories that is not masked,
-	// so the owner sees the names (never a content) before --yes.
-	for (const harness of plan.harnesses) {
-		for (const { dir, masked } of overlayListings(plan.home, harness)) {
-			const names = [...deps.listDir(dir)]
-				.sort()
-				.map((name) =>
-					masked.includes(name)
-						? `${shownName(name)} (masked)`
-						: shownName(name),
-				);
-			out.push(
-				`${harness} sandbox sees in ${dir} (names only): ${names.length > 0 ? names.join(", ") : "nothing listed (empty, missing or not readable)"}`,
-			);
-		}
-	}
-	out.push(
-		"warning: every name above that is not masked is readable by the agent in the sandbox (and by the owner's hooks that run there), including other tools' data and credentials; masked means replaced by a scratch directory of this run. Read this listing before --yes",
-	);
+	out.push(...overlayListingLines(plan.home, plan.harnesses, deps));
 	if (plan.missingTools.length > 0) {
 		out.push(
 			`refused: not found on the host: ${plan.missingTools.join(", ")} (install it; nothing is started without it)`,
@@ -1482,6 +1495,8 @@ export type MainContext = Omit<PlanContext, "ids"> & {
 	findTool(name: string): string | undefined;
 	/** The owner's uid and gid, or undefined when they cannot be read (capstone AB-1). */
 	readIds(): Ids | undefined;
+	/** Writes text to the terminal at once, before a step that takes the terminal (the login step). */
+	print(text: string): void;
 };
 
 /** The host tools every sandbox needs (facts F17: pasta; F9: bwrap). */
@@ -1509,17 +1524,21 @@ export async function main(
 	}
 
 	if (args.login === "agy") {
-		const intro = `agy login step (one paid session): the sandbox with this terminal attached; open the printed URL by hand and paste the code (agy waits 60 s). Keyring: ${plan.keyringDir}\n`;
+		// Capstone round 4: the login step runs agy in the full <home>/.gemini overlay with all
+		// approvals, so it shows the same names-only listing as the plan, before agy starts.
+		const listing = overlayListingLines(plan.home, ["agy"], context.deps);
+		const intro = `agy login step (one paid session): the sandbox with this terminal attached; open the printed URL by hand and paste the code (agy waits 60 s). Keyring: ${plan.keyringDir}\n${listing.join("\n")}\n`;
 		if (!args.yes) {
 			return {
 				exit: 0,
 				stdout: `${intro}nothing started: run again with --yes to log in\n`,
 			};
 		}
+		context.print(intro);
 		const scratch = context.options.scratch;
 		const refused = prepareScratch(plan, new Set<Harness>(["agy"]), scratch);
 		if (refused !== undefined) {
-			return { exit: 1, stdout: `${intro}refused: ${refused}\n` };
+			return { exit: 1, stdout: `refused: ${refused}\n` };
 		}
 		const start = prepareStart(
 			plan,
@@ -1529,7 +1548,7 @@ export async function main(
 			scratch,
 		);
 		if ("problem" in start) {
-			return { exit: 1, stdout: `${intro}${start.problem}\n` };
+			return { exit: 1, stdout: `${start.problem}\n` };
 		}
 		const code = await context.interactive(loginCommand(plan, start.workDir), {
 			cwd: start.workDir,
@@ -1537,7 +1556,7 @@ export async function main(
 		});
 		return {
 			exit: code === 0 ? 0 : 1,
-			stdout: `${intro}login step exited ${String(code)}\n`,
+			stdout: `login step exited ${String(code)}\n`,
 		};
 	}
 
@@ -1877,6 +1896,9 @@ if (import.meta.main) {
 			interactiveInGroup(processes, command, options),
 		findTool: findHostTool,
 		readIds: realIds,
+		print: (text) => {
+			process.stdout.write(text);
+		},
 	});
 	process.stdout.write(result.stdout);
 	process.exit(result.exit);

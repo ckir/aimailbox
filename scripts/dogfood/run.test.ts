@@ -189,6 +189,8 @@ type World = {
 	files: Map<string, string[]>;
 	scratch: string[];
 	interactive: Call[];
+	/** What main printed before it returned, and when the login step started, in order. */
+	events: string[];
 	context: MainContext;
 };
 
@@ -294,6 +296,7 @@ function world(
 	const calls: Call[] = [];
 	const scratch: string[] = [];
 	const interactive: Call[] = [];
+	const events: string[] = [];
 	let clock = Date.UTC(2026, 10, 29, 12, 0, 0);
 	let ids = 0;
 	const deps: RunDeps = {
@@ -395,13 +398,17 @@ function world(
 		options,
 		async interactive(command, options) {
 			interactive.push({ command: [...command], ...options, timeoutMs: 0 });
+			events.push("interactive");
 			return 0;
+		},
+		print(text) {
+			events.push(`print:${text}`);
 		},
 		findTool: (name) =>
 			h.missing.includes(name) ? undefined : `/usr/bin/${name}`,
 		readIds: () => h.ids,
 	};
-	return { deps, options, calls, files, scratch, interactive, context };
+	return { deps, options, calls, files, scratch, interactive, events, context };
 }
 
 function args(...extra: string[]): RunArguments {
@@ -3128,4 +3135,81 @@ describe("the results file is checked before it is read, and the real reader nev
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}, 5000);
+});
+
+describe("the login step shows what the agy overlay exposes before it starts agy (capstone round 4, open question 1)", () => {
+	const HOME = CONTEXT.home;
+	const LISTING = [
+		`agy sandbox sees in ${HOME}/.gemini (names only): antigravity-cli, oauth_creds.json`,
+		`agy sandbox sees in ${HOME}/.gemini/antigravity-cli (names only): brain (masked), settings.json`,
+	];
+
+	function listed(): Host {
+		const h = host();
+		h.overlays.set(`${HOME}/.gemini`, ["oauth_creds.json", "antigravity-cli"]);
+		h.overlays.set(`${HOME}/.gemini/antigravity-cli`, [
+			"settings.json",
+			"brain",
+		]);
+		h.overlays.set(`${HOME}/.claude`, ["history.jsonl"]);
+		return h;
+	}
+
+	test("without --yes the login step prints the agy listing and the warning, nothing of Claude, and starts nothing", async () => {
+		const w = world(ok, new Map(), listed());
+		const out = await main(
+			["--scratch-root", ROOT, "--login", "agy"],
+			w.context,
+		);
+		expect<number>(out.exit).toBe(0);
+		for (const line of LISTING) expect<string>(out.stdout).toContain(line);
+		expect<string>(out.stdout).toContain("Read this listing before --yes");
+		expect<string>(out.stdout).not.toContain("claude sandbox sees");
+		expect<number>(w.interactive.length).toBe(0);
+		expect<number>(w.scratch.length).toBe(0);
+	});
+
+	test("with --yes the listing is printed before agy starts, then the login step runs", async () => {
+		const w = world(ok, new Map(), listed());
+		const out = await main(
+			["--scratch-root", ROOT, "--login", "agy", "--yes"],
+			w.context,
+		);
+		expect<number>(out.exit).toBe(0);
+		const first = w.events.findIndex((e) => e.startsWith("print:"));
+		const started = w.events.indexOf("interactive");
+		expect<boolean>(first >= 0 && started > first).toBe(true);
+		const printed = w.events
+			.slice(0, started)
+			.filter((e) => e.startsWith("print:"))
+			.join("");
+		for (const line of LISTING) expect<string>(printed).toContain(line);
+		expect<string>(printed).toContain("Read this listing before --yes");
+		expect<string>(out.stdout).toContain("login step exited 0");
+	});
+
+	test("with the real listDir the login listing holds names only, never a file's content", async () => {
+		const base = mkdtempSync(join(tmpdir(), "dogfood-login-listing-"));
+		try {
+			const home = realpathSync(base);
+			const words = "plain words planted only inside a gemini file";
+			mkdirSync(join(home, ".gemini", "antigravity-cli", "brain"), {
+				recursive: true,
+			});
+			writeFileSync(join(home, ".gemini", "oauth_creds.json"), words);
+			writeFileSync(join(home, ".gemini", "antigravity-cli", "token"), words);
+			const w = world();
+			const out = await main(["--scratch-root", ROOT, "--login", "agy"], {
+				...w.context,
+				home,
+				deps: { ...w.deps, listDir: realListDir },
+			});
+			expect<string>(out.stdout).toContain("oauth_creds.json");
+			expect<string>(out.stdout).toContain("brain (masked)");
+			expect<string>(out.stdout).toContain("token");
+			expect<boolean>(out.stdout.includes(words)).toBe(false);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
 });

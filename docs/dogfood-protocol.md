@@ -131,7 +131,10 @@ private keyring (`gnome-keyring-daemon`), whose directory lives under the scratc
 
 The `agy` login is therefore a one-time step of the owner, done in a terminal:
 
-1. Run `bun run scripts/dogfood/run.ts --login agy` to see what it will do, then the same with `--yes`.
+1. Run `bun run scripts/dogfood/run.ts --login agy` to see what it will do, then the same with `--yes`. The first command prints the
+   names (never the contents) of the entries in `<home>/.gemini` and `<home>/.gemini/antigravity-cli` that `agy` can read in the
+   sandbox, the masked ones marked (section 4); the login step runs `agy` in that overlay with all approvals and an outbound network, so
+   read the listing before the second command. The second command prints the same listing again before `agy` starts.
 2. `agy` prints a Google URL. The sandbox has no display: open the URL by hand in your own browser.
 3. Paste the authorization code into the terminal within 60 seconds. If the time runs out, `agy` prints "Authentication required" and the step
    fails; run it again.
