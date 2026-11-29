@@ -30,6 +30,7 @@ import {
 	type MountSource,
 	mountProblem,
 	mountSources,
+	PASTA_ARGS,
 	type PathInfo,
 	type PathProbe,
 	privateDirProblem,
@@ -137,7 +138,7 @@ const SANDBOX_LANG = "C.UTF-8";
 
 /** Turn limit per Claude Code call (--max-turns). agy has no turn-limit flag (facts F14). */
 export const MAX_TURNS = 25;
-/** Wall-clock limit per harness call, both harnesses; on expiry the outer bwrap is killed (F13). */
+/** Wall-clock limit per harness call, both harnesses; on expiry the whole process group is killed (F17). */
 export const SESSION_TIMEOUT_MS = 10 * 60 * 1000;
 /** agy's own --print-timeout, a minute inside the outer timeout so agy can end the turn itself. */
 export const AGY_PRINT_TIMEOUT_SECONDS = SESSION_TIMEOUT_MS / 1000 - 60;
@@ -409,13 +410,16 @@ export function printPlan(plan: Plan): string {
 		`versions: measured before the sessions, inside the sandbox, with ${plan.harnesses.map((h) => `${h} --version`).join(" and ")}; recorded as ${UNMEASURED_VERSION} (with a warning) if that call fails`,
 	);
 	out.push(
-		`bounds: wall-clock timeout ${plan.timeoutMs / 1000} s per harness call, on expiry the outer bwrap is killed; standard input closed`,
+		`bounds: wall-clock timeout ${plan.timeoutMs / 1000} s per harness call, on expiry the whole process group (pasta, bwrap and everything inside) is killed; standard input closed`,
+	);
+	out.push(
+		"limits: a SIGKILL of the runner itself cannot be handled: the sandbox then runs until the harness ends (Claude by --max-turns, agy by --print-timeout 540s); no mechanism found (facts F17 addendum)",
 	);
 	out.push(
 		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (never touching /run/user, /run/dbus or /var/run; all but the root-owned system binds such as /etc/resolv.conf, which is a link here, must also be no link and resolve to themselves); --unshare-all --share-net inside pasta; never the home itself`,
 	);
 	out.push(
-		"network: a private network namespace through pasta --config-net (outbound only, no host abstract sockets such as the X server), facts F17; each sandbox runs in its own process group, killed as a group on a timeout or a signal",
+		`network: a private network namespace through pasta (${PASTA_ARGS.slice(0, -1).join(" ")}): outbound connections and DNS only, no port forwarding either way, no host loopback, no host abstract sockets such as the X server (facts F17 and its addendum); each sandbox runs in its own process group, killed as a group on a timeout or on SIGINT, SIGTERM, SIGHUP or SIGQUIT of the runner`,
 	);
 	for (const harness of plan.harnesses) {
 		if (harness === "claude") {
@@ -431,7 +435,7 @@ export function printPlan(plan: Plan): string {
 				`agy: overlay of ${plan.home}/.gemini (writes discarded), brain in ${paths.agyBrain}; a private bus and private keyring (dbus-run-session, gnome-keyring-daemon) in ${plan.keyringDir}, never the owner's bus; grant ${AGY_GRANT_ARGS.join(" ")} inside the sandbox only; --print-timeout ${plan.agyPrintTimeoutSeconds}s besides the outer timeout (agy has no turn-limit flag)`,
 			);
 			out.push(
-				`agy login check: one call before the agy sessions; if agy asks for a login the run stops. Log in once in a terminal with: ${loginCommandText(plan)}`,
+				`agy login check: one call before the agy sessions; if agy asks for a login the run stops. Log in once in a terminal with: ${loginCommandText(plan)} (the login step has no timeout while the owner is at the terminal; it is killed as a group when it ends or on a signal)`,
 			);
 		}
 	}
@@ -1289,8 +1293,9 @@ export async function main(
 	};
 }
 
-// The real seams. The spawns are never exercised by the tests; the file functions below are,
-// in temporary directories only (fix round 1, IMPORTANT 1 (c)).
+// The real seams. No test starts a harness, pasta or bwrap through them; the file functions are
+// exercised in temporary directories (fix round 1, IMPORTANT 1 (c)) and the process seam with a
+// harmless `sh -c 'sleep ...'` only (fix rounds 2 and 3).
 
 /** Appends and reads the results and failures files without following a link (O_NOFOLLOW). */
 export function realFileDeps(): Pick<RunDeps, "append" | "readLines"> {
@@ -1440,6 +1445,34 @@ export function realProcesses(): ProcessSeam & { killAll(): void } {
 	};
 }
 
+/**
+ * The runner's signals (fix rounds 2 and 3, facts F17 addendum): the sandboxes run in their own
+ * sessions (setsid), so a signal to the runner does not reach them. Closing the owner's terminal
+ * (SIGHUP) killed the runner and left a sandbox running (measured under a pty). Each of these
+ * kills every live group, then exits 128 + the signal number. SIGKILL cannot be handled: the
+ * sandbox then runs until the harness ends (Claude by --max-turns, agy by --print-timeout); no
+ * mechanism was found. The login step has no timeout: the owner is at the terminal.
+ */
+export const RUNNER_SIGNALS = [
+	["SIGINT", 130],
+	["SIGTERM", 143],
+	["SIGHUP", 129],
+	["SIGQUIT", 131],
+] as const;
+
+export function installSignalKills(
+	processes: { killAll(): void },
+	on: (signal: (typeof RUNNER_SIGNALS)[number][0], handler: () => void) => void,
+	exit: (code: number) => void,
+): void {
+	for (const [signal, code] of RUNNER_SIGNALS) {
+		on(signal, () => {
+			processes.killAll();
+			exit(code);
+		});
+	}
+}
+
 /** The host tools, looked up only in the host-side PATH the spawns use (never process.env). */
 export function findHostTool(name: string): string | undefined {
 	for (const dir of hostEnv("/").PATH?.split(":") ?? []) {
@@ -1504,16 +1537,13 @@ export function realScratch(): ScratchSeam {
 
 if (import.meta.main) {
 	const processes = realProcesses();
-	// Fix round 2: a signal to the runner kills every sandbox group before it exits.
-	for (const [signal, code] of [
-		["SIGINT", 130],
-		["SIGTERM", 143],
-	] as const) {
-		process.on(signal, () => {
-			processes.killAll();
-			process.exit(code);
-		});
-	}
+	installSignalKills(
+		processes,
+		(signal, handler) => {
+			process.on(signal, handler);
+		},
+		(code) => process.exit(code),
+	);
 	const result = await main(process.argv.slice(2), {
 		home: homedir(),
 		checkout: resolve(import.meta.dir, "..", ".."),

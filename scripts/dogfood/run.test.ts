@@ -24,6 +24,7 @@ import { dirname, join } from "node:path";
 import { cases } from "./prompts.ts";
 import {
 	ENV_ALLOWLIST,
+	installSignalKills,
 	interactiveInGroup,
 	LOGIN_PROMPT,
 	type MainContext,
@@ -57,6 +58,15 @@ const CONTEXT: PlanContext = {
 const SANDBOX_HEAD = [
 	"pasta",
 	"--config-net",
+	"-t",
+	"none",
+	"-u",
+	"none",
+	"-T",
+	"none",
+	"-U",
+	"53",
+	"--no-map-gw",
 	"--",
 	"bwrap",
 	"--die-with-parent",
@@ -580,7 +590,7 @@ describe("printPlan", () => {
 
 	test("the plan prints --print-timeout with its unit, never a bare number", () => {
 		const text = printPlan(plan());
-		const values = [...text.matchAll(/--print-timeout (\S+)/g)].map(
+		const values = [...text.matchAll(/--print-timeout ([^\s);,]+)/g)].map(
 			(m) => m[1],
 		);
 		expect<number>(values.length > 0 ? 1 : 0).toBe(1);
@@ -679,7 +689,9 @@ describe("main with --yes", () => {
 		const all = [...w.calls, ...login.interactive];
 		expect<number>(all.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1 + 2 + 1);
 		for (const call of all) {
-			expect<unknown>(call.command.slice(0, 6)).toEqual(SANDBOX_HEAD);
+			expect<unknown>(call.command.slice(0, SANDBOX_HEAD.length)).toEqual(
+				SANDBOX_HEAD,
+			);
 			expect<boolean>(call.command.includes("--unshare-net")).toBe(false);
 		}
 	});
@@ -780,7 +792,9 @@ describe("main with --yes", () => {
 		expect<number>(w.calls.length).toBe(0);
 		expect<number>(w.interactive.length).toBe(1);
 		const command = w.interactive[0]?.command ?? [];
-		expect<unknown>(command.slice(0, 6)).toEqual(SANDBOX_HEAD);
+		expect<unknown>(command.slice(0, SANDBOX_HEAD.length)).toEqual(
+			SANDBOX_HEAD,
+		);
 		expect<boolean>(command.includes("dbus-run-session")).toBe(true);
 		expect<boolean>(command.includes(LOGIN_PROMPT)).toBe(true);
 		expect<boolean>(command.includes("--dangerously-skip-permissions")).toBe(
@@ -801,7 +815,7 @@ describe("runAll, the commands", () => {
 		const p = plan("--harness", "claude");
 		await runAll(p, w.deps, w.options);
 		const first = firstTurns(w.calls)[0]?.command ?? [];
-		expect<unknown>(first.slice(0, 6)).toEqual(SANDBOX_HEAD);
+		expect<unknown>(first.slice(0, SANDBOX_HEAD.length)).toEqual(SANDBOX_HEAD);
 		const at = first.indexOf("claude");
 		expect<unknown>(first.slice(at, at + 9)).toEqual([
 			"claude",
@@ -840,7 +854,7 @@ describe("runAll, the commands", () => {
 		expect<number>(w.calls.indexOf(versions[0] as Call)).toBe(0);
 		expect<number>(w.calls.indexOf(versions[1] as Call)).toBe(1);
 		const claude = versions.find((c) => !isAgy(c.command))?.command ?? [];
-		expect<unknown>(claude.slice(0, 6)).toEqual(SANDBOX_HEAD);
+		expect<unknown>(claude.slice(0, SANDBOX_HEAD.length)).toEqual(SANDBOX_HEAD);
 		expect<unknown>(claude.slice(-2)).toEqual(["claude", "--version"]);
 		expect<boolean>(claude.includes(`${CONTEXT.home}/.claude`)).toBe(true);
 		const agy = versions.find((c) => isAgy(c.command))?.command ?? [];
@@ -1829,7 +1843,7 @@ describe("the host tools and the network isolation (fix round 2, facts F17)", ()
 	test("the plan names the isolation: a private network namespace through pasta, outbound only", () => {
 		const text = printPlan(plan());
 		expect<string>(text).toContain(
-			"network: a private network namespace through pasta --config-net (outbound only, no host abstract sockets such as the X server)",
+			"network: a private network namespace through pasta (pasta --config-net -t none -u none -T none -U 53 --no-map-gw): outbound connections and DNS only, no port forwarding either way, no host loopback, no host abstract sockets such as the X server (facts F17 and its addendum)",
 		);
 		expect<string>(text).not.toContain("refused");
 	});
@@ -2159,5 +2173,131 @@ describe("the real process seam, with a harmless sleep only (no pasta, no bwrap)
 		await Bun.sleep(100);
 		expect<string>(groupMembers(a.pid)).toBe("");
 		expect<string>(groupMembers(b.pid)).toBe("");
+	});
+});
+
+describe("the runner's signal handlers (fix round 3, facts F17 addendum)", () => {
+	const EXPECTED: readonly (readonly [string, number])[] = [
+		["SIGINT", 130],
+		["SIGTERM", 143],
+		["SIGHUP", 129],
+		["SIGQUIT", 131],
+	];
+
+	test("SIGINT, SIGTERM, SIGHUP and SIGQUIT each kill every live group, then exit 128 + the signal number", () => {
+		const handlers = new Map<string, () => void>();
+		let kills = 0;
+		const exits: number[] = [];
+		installSignalKills(
+			{
+				killAll() {
+					kills++;
+				},
+			},
+			(signal, handler) => {
+				handlers.set(signal, handler);
+			},
+			(code) => {
+				exits.push(code);
+			},
+		);
+		expect<string[]>([...handlers.keys()].sort()).toEqual(
+			EXPECTED.map(([signal]) => signal).sort(),
+		);
+		for (const [signal, code] of EXPECTED) {
+			const before = kills;
+			handlers.get(signal)?.();
+			expect<number>(kills).toBe(before + 1);
+			expect<number | undefined>(exits.at(-1)).toBe(code);
+		}
+	});
+
+	test("with real groups (a harmless sleep), every signal's handler leaves no group alive", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "dogfood-signal-"));
+		try {
+			for (const [signal] of EXPECTED) {
+				const processes = realProcesses();
+				const handlers = new Map<string, () => void>();
+				installSignalKills(
+					processes,
+					(name, handler) => {
+						handlers.set(name, handler);
+					},
+					() => {},
+				);
+				const child = processes.start(
+					["/bin/sh", "-c", "sleep 307 & sleep 307"],
+					{
+						cwd: dir,
+						env: { PATH: "/usr/bin:/bin" },
+						interactive: false,
+					},
+				);
+				await Bun.sleep(100);
+				handlers.get(signal)?.();
+				expect<number | null>(await child.exited).toBe(null);
+				await Bun.sleep(100);
+				expect<string>(groupMembers(child.pid)).toBe("");
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("the login step's own session (fix round 3, Minor)", () => {
+	test("an interactive start also leads its own process group and session (pgid = sid = pid)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "dogfood-login-"));
+		const processes = realProcesses();
+		// The child exits by itself within seconds, and is killed by pid as well as by group in
+		// `finally`, so a regression (no own session, so the group kill misses it) fails fast
+		// instead of hanging on `exited`.
+		const child = processes.start(["/bin/sh", "-c", "sleep 30"], {
+			cwd: dir,
+			env: { PATH: "/usr/bin:/bin" },
+			interactive: true,
+		});
+		try {
+			await Bun.sleep(100);
+			const info = spawnSync(
+				"ps",
+				["-o", "pgid=,sid=", "-p", String(child.pid)],
+				{
+					encoding: "utf8",
+				},
+			);
+			expect<string[]>((info.stdout ?? "").trim().split(/\s+/)).toEqual([
+				String(child.pid),
+				String(child.pid),
+			]);
+			processes.killAll();
+			await child.exited;
+			await Bun.sleep(100);
+			expect<string>(groupMembers(child.pid)).toBe("");
+		} finally {
+			try {
+				process.kill(child.pid, "SIGKILL");
+			} catch {
+				// already gone
+			}
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("the plan states the limits it cannot enforce (fix round 3, Minor)", () => {
+	test("the timeout kills the whole process group, the login step has no timeout, and a SIGKILL of the runner is a residual risk", () => {
+		const text = printPlan(plan());
+		expect<string>(text).toContain(
+			"on expiry the whole process group (pasta, bwrap and everything inside) is killed",
+		);
+		expect<string>(text).not.toContain("the outer bwrap is killed");
+		const login = printPlan(plan("--harness", "agy"));
+		expect<string>(login).toContain(
+			"the login step has no timeout while the owner is at the terminal",
+		);
+		expect<string>(text).toContain(
+			"a SIGKILL of the runner itself cannot be handled: the sandbox then runs until the harness ends (Claude by --max-turns, agy by --print-timeout 540s); no mechanism found (facts F17 addendum)",
+		);
 	});
 });

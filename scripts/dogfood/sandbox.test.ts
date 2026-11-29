@@ -71,6 +71,26 @@ function probe(
 
 const LINK: PathInfo = { kind: "symlink", uid: 1001, mode: 0o120777 };
 
+/**
+ * pasta with every port forwarding off (facts F17 addendum, measured): no sandbox listener published
+ * (-t none, -u none), no host port forwarded in (-T none), only UDP 53 for DNS (-U 53), and the
+ * gateway not mapped to the host's loopback (--no-map-gw).
+ */
+const PASTA_HEAD = [
+	"pasta",
+	"--config-net",
+	"-t",
+	"none",
+	"-u",
+	"none",
+	"-T",
+	"none",
+	"-U",
+	"53",
+	"--no-map-gw",
+	"--",
+];
+
 type Op = { flag: string; values: string[] };
 
 const ARITY: Readonly<Record<string, number>> = {
@@ -222,10 +242,8 @@ describe("bwrapArgs, both harnesses", () => {
 				"-c",
 				"echo",
 			]);
-			expect<string[]>(command.slice(0, 6)).toEqual([
-				"pasta",
-				"--config-net",
-				"--",
+			expect<string[]>(command.slice(0, PASTA_HEAD.length + 3)).toEqual([
+				...PASTA_HEAD,
 				"bwrap",
 				"--die-with-parent",
 				"--clearenv",
@@ -241,13 +259,35 @@ describe("bwrapArgs, both harnesses", () => {
 			expect<number>(command.filter((a) => a === "pasta").length).toBe(1);
 		});
 
+		test(`${harness}: pasta forwards no ports either way and does not map the gateway to the host loopback (facts F17 addendum)`, () => {
+			const command = sandboxCommand(options(harness), [
+				"/bin/sh",
+				"-c",
+				"echo",
+			]);
+			const pasta = command.slice(0, command.indexOf("bwrap"));
+			const value = (flag: string) => pasta[pasta.indexOf(flag) + 1];
+			expect<string | undefined>(value("-t")).toBe("none");
+			expect<string | undefined>(value("-u")).toBe("none");
+			expect<string | undefined>(value("-T")).toBe("none");
+			expect<string | undefined>(value("-U")).toBe("53");
+			expect<boolean>(pasta.includes("--no-map-gw")).toBe(true);
+			for (const flag of [
+				"--map-host-loopback",
+				"--map-guest-addr",
+				"-a",
+				"--address",
+			]) {
+				expect<boolean>(pasta.includes(flag)).toBe(false);
+			}
+			expect<string | undefined>(pasta.at(-1)).toBe("--");
+		});
+
 		test(`${harness}: sandboxCommand is pasta, then exactly bwrapArgs, then -- and the command`, () => {
 			const input = options(harness);
 			const inner = ["claude", "-p", "--looks-like-a-flag"];
 			expect<string[]>(sandboxCommand(input, inner)).toEqual([
-				"pasta",
-				"--config-net",
-				"--",
+				...PASTA_HEAD,
 				"bwrap",
 				...bwrapArgs(input),
 				"--",

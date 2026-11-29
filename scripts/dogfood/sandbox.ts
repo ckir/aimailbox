@@ -301,9 +301,26 @@ export function bwrapArgs(options: SandboxOptions): string[] {
  * Facts F17: `--share-net` shares the HOST network namespace, where the owner's abstract unix
  * sockets live (the X server answered a connection from a sandbox). Every sandbox runs inside
  * pasta's private network namespace with outbound access only; bwrap's `--share-net` then shares
- * that private namespace. `--` ends pasta's options.
+ * that private namespace. `--` ends pasta's options. pasta prints a harmless "Couldn't get any
+ * nameserver address" warning on its standard error with these options (measured); the runner
+ * never reads that stream and does not treat it as a failure.
  */
-export const PASTA_ARGS = ["pasta", "--config-net", "--"] as const;
+export const PASTA_ARGS = [
+	"pasta",
+	"--config-net",
+	// Facts F17 addendum: pasta's DEFAULT port forwarding exposed the host's 127.0.0.1 services
+	// to the sandbox and published sandbox listeners on every host interface. All of it is off:
+	"-t",
+	"none", // no TCP listener of the sandbox published on the host
+	"-u",
+	"none", // no UDP listener of the sandbox published on the host
+	"-T",
+	"none", // no host TCP port forwarded into the sandbox
+	"-U",
+	"53", // only UDP 53, so DNS reaches the host resolver stub (measured working)
+	"--no-map-gw", // the gateway address is not mapped to the host's loopback
+	"--",
+] as const;
 
 /**
  * The one builder of a full sandbox command line (facts F17, F13): pasta, then bwrap with
