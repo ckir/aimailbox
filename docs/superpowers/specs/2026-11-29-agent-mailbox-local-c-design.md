@@ -54,50 +54,66 @@ arguments; 3 the client's own failure. Texts are fixed words plus validated valu
 
 ### 4.1 What is installed, and where
 
-| Item              | Path                                       | Mode | Content                                                              |
-| ----------------- | ------------------------------------------ | ---- | -------------------------------------------------------------------- |
-| Rule, Claude Code | `<home>/.claude/rules/aimailbox.md`        | 0644 | marker line, then `ALWAYS_ON_RULE`                                   |
-| Rule, Antigravity | `<home>/.gemini/config/rules/aimailbox.md` | 0644 | frontmatter `trigger: always_on`, marker line, then `ALWAYS_ON_RULE` |
-| Launcher          | `<bin dir>/aimailbox`                      | 0755 | a shell script (4.2)                                                 |
-| Policy            | the existing `policyPath(seam)`            | 0600 | the default-deny policy, created only if no entry exists             |
+| Item              | Path                                       | Mode | Content                                                                |
+| ----------------- | ------------------------------------------ | ---- | ---------------------------------------------------------------------- |
+| Rule, Claude Code | `<home>/.claude/rules/aimailbox.md`        | 0644 | marker line, then `ALWAYS_ON_RULE`                                     |
+| Rule, Antigravity | `<home>/.gemini/config/rules/aimailbox.md` | 0644 | frontmatter `trigger: always_on`, marker line, then `ALWAYS_ON_RULE`   |
+| Launcher          | `<bin dir>/aimailbox`                      | 0755 | a shell script (4.2)                                                   |
+| Policy            | the existing `policyPath(seam)`            | 0600 | the default-deny policy, created only if no entry exists               |
+| State directory   | the existing `dataDir(seam)`               | 0700 | created empty if missing (spec 9.1 rule 2); setup writes nothing in it |
 
 A harness is found when its directory exists (`<home>/.claude`, or `CLAUDE_CONFIG_DIR` when that is set, which Claude Code reads as its
 configuration directory (its own binary says so); `<home>/.gemini`); nothing on PATH is executed to find one. For Claude Code the rule path is
 `<that directory>/rules/aimailbox.md`; whether Antigravity has an equivalent variable is checked in task 0 (section 10). `--harness`
 overrides detection and creates the directory if the human names the harness. `<bin dir>` is `AIMAILBOX_BIN_DIR`, else `<home>/.local/bin`.
-Setup creates missing parent directories (`mkdirp`) with mode 0755, except the policy directory (the existing code's mode).
+Setup creates missing parent directories (`mkdirp`) with mode 0755, except the policy directory and the state directory (the existing code's
+modes).
 
-The marker line is an HTML comment that says the file is managed by `aimailbox setup`, which format it is, and that edits are overwritten. A
+The marker line is an HTML comment that says the file is managed by `aimailbox setup`, which format it is, and that edits are overwritten. Its
+exact text, and the launcher's marker comment (the second line of the launcher, after the shebang, also matched as a whole line), are
+constants in code that the tests import; the plan fixes them. A
 file is "ours" only when the marker is a whole line, exactly equal, at a fixed place: the first line of the Claude file, and the first line
 after the closing `---` of the frontmatter in the Antigravity file. A foreign file that merely quotes the marker is not ours. The rest of an
 own file belongs to setup: a human's edit inside it is overwritten by the next `setup` (reported as `updated`) and the file is deleted by
 `uninstall`. Setup writes an item only when its path is missing, or is a regular file that is ours; it rewrites an own file whose
 content differs (`updated`, so a changed rule text reaches the harness on the next run); an own file with the same content is `unchanged`.
 Anything else at the path (a file without the marker, a directory, any symbolic link, a FIFO) is `refused (not a file setup owns)` and is never
-read through, written through or removed; the other items still proceed. Nothing is written through a symbolic link, including a link in a
-parent directory that `realPath` shows leaves the home directory.
+read through, written through or removed; the other items still proceed. Nothing is written through a symbolic link below the harness
+directory: the harness directory itself (`<home>/.claude`, `CLAUDE_CONFIG_DIR`, `<home>/.gemini`, and the launcher's bin directory) may be a
+link or lie outside the home directory, because the human chose it (a dotfiles manager does this), but every component below it (`rules`,
+`config`, the file) must be a real directory or file, and a link there is `refused (not a file setup owns)`. Each outcome line shows the real
+path that was written, through `showPath`. My call.
 
 ### 4.2 The launcher
 
-`#!/bin/sh`, a marker comment, a guard that prints one line to standard error and exits 3 when the checkout's `main.ts` is gone (`aimailbox:
-the checkout moved; run aimailbox setup again`), then `exec '<bun>' --no-env-file --config=/dev/null --tsconfig-override='<checkout>/tsconfig.json' run '<main.ts>' "$@"`. The flags are
+`#!/bin/sh`, a marker comment, a guard that prints one line to standard error and exits 3 when the checkout's `main.ts` is gone or `<bun>` is
+not executable (`aimailbox: the checkout or bun is gone; run setup again with bun run src/client/main.ts setup from the checkout`; the line
+does not tell the human to run the launcher, which is the thing that failed), then `exec '<bun>' --no-env-file --config=/dev/null --tsconfig-override='<checkout>/tsconfig.json' run '<main.ts>' "$@"`. The flags are
 needed: MEASURED on 2026-11-29 (Bun 1.4.4), a plain `bun run` reads `bunfig.toml` and `.env` from the CURRENT directory, so an agent working in
 a repository that holds `bunfig.toml` with `preload` runs that code inside the client, and a `.env` there can set `AIMAILBOX_CONFIG_DIR` and so
 move the policy file; the flags above stopped both (entry in `.clavity/local-anomalies.md`). A test builds a hostile working directory and
 proves the launcher ignores it. The plan 5 hook entry point needs the same flags. Until the launcher exists, `bun run src/client/main.ts` must
 not be run from a repository you do not trust. `<bun>` is the absolute path of the bun that runs
-setup, `<main.ts>` the absolute path of this checkout's `src/client/main.ts`, both from the seam (4.4), both quoted with `shellQuote`; if
-either cannot be quoted safely the launcher is `refused (unsafe path)` and nothing else is affected. After writing it, setup checks that the
-bin directory is in `PATH`; if not, it prints a `next:` line naming the directory.
+setup, `<main.ts>` the absolute path of this checkout's `src/client/main.ts`, both from the seam (4.4), and `<checkout>` is three
+`dirname` steps above `<main.ts>`; all three paths are quoted with `shellQuote`, and if any cannot be quoted safely the launcher is `refused
+(unsafe path)` and nothing else is affected. After writing it, setup checks that the bin directory is in `PATH`; if not, it prints a `next:`
+line naming the directory. An older Bun would drop the isolation without a word (Bun ignores an unknown flag: MEASURED 2026-11-29, `bun
+--no-such-flag run x.ts` ran and exited 0), so setup refuses the launcher (`refused (bun too old)`) unless the running bun's version is at
+least a constant that task 0 sets from measurement. It always prints a `next:` line asking the human to run `aimailbox status` in a new shell, because setup does not
+execute the launcher itself.
 
 ### 4.3 Uninstall
 
-Removes, per harness chosen, only own rule files, and the launcher if it is ours; then prints each outcome. It never removes a directory it
-created (a rules directory may hold the human's other files). It keeps the policy and the local store unless `--policy` or `--store` is named,
-each deleting only a regular file at its path (never a link or a directory; no marker is needed because the flag is the explicit ask): the
-policy, which may hold the human's own rules, with a line saying how many rules it held; the store file and its `-journal` file (the store uses
-SQLite's default rollback journal, so no `-wal` or `-shm`). It says what was deleted. It never touches the signing key (there is none
-yet; plan 3 adds `--key` and the statement spec 9.3 rule 1 requires). Running it twice reports `absent`.
+Removes, per harness chosen, only own rule files; then the launcher if it is ours AND no own rule file remains in either harness's location
+(so `uninstall --harness claude` leaves the launcher, reported `kept (the agy rule still needs it)`, and only a run that leaves no own rule
+file removes it); then prints each outcome. It never removes a directory (a rules directory may hold the human's other files, and setup
+cannot know whether it created one), so a round trip can leave empty directories. It keeps the policy, the state directory and the local store
+unless `--policy` or `--store` is named, each deleting only a regular file at its path (never a link or a directory; no marker is needed because
+the flag is the explicit ask): the policy, which may hold the human's own rules, with a line saying how many rules it held; the store file and
+its `-journal` file (the store uses SQLite's default rollback journal, so no `-wal` or `-shm`), with a line saying how many notes and drafts it
+held, or that it could not be read. It says what was deleted. It never touches the signing key (there is none yet; plan 3 adds `--key` and the
+statement spec 9.3 rule 1 requires). Running it twice reports `absent` for every item; after a full uninstall the command `aimailbox` is gone,
+so the second run is `bun run src/client/main.ts uninstall` from the checkout.
 
 ### 4.4 What the seam gains
 
@@ -119,9 +135,10 @@ Every write is atomic (`writeTextAtomic`); an interrupted setup leaves each item
 ## 6. How it is proven
 
 Product tests live next to the code: for each item, a missing path, an own file with the same and with different content, a foreign file, a
-directory, a symbolic link (live, dangling, and in a parent), a path with a line feed in it, a second run, an interrupted first run (one
-item present), `--harness` for each value, `--dry-run` (nothing on disk changed), a refusal without a terminal, and the round trip
-setup then uninstall leaving only what the human owns. Each test is proven non-vacuous by a logic mutant (flip the ownership check; drop the
+directory, a symbolic link (live, dangling, and below the harness directory; and the harness directory itself a link, which is allowed), a path
+with a line feed in it, a second run, an interrupted first run (one item present), `--harness` for each value, `--dry-run` (nothing on disk
+changed), a refusal without a terminal, the launcher guard with `main.ts` gone and with `<bun>` not executable, a partial uninstall that keeps
+the launcher, and the round trip setup then uninstall leaving no file setup created (empty directories may remain, 4.3). Each test is proven non-vacuous by a logic mutant (flip the ownership check; drop the
 marker test; write through a link). `seam-real.test.ts` covers the three new seam methods against a real temporary directory. A child-process
 test runs `setup --dry-run` and the refusal of a write without a terminal through `main.ts` over a temporary home (a child has no terminal;
 the write paths are proven through `runCli` with the test seam's interactive flag; there is no environment override or other bypass of the
@@ -133,7 +150,11 @@ terminal rule, because an agent must not be able to defeat it). The existing dis
 
 - `scripts/dogfood/score.ts` (test-only, not shipped in the client): reads transcripts, parses every line as JSON (never a regular
   expression over raw text; a transcript is untrusted text), finds shell calls whose command is an `aimailbox lookup`, and scores sessions. It
-  prints counts and session identifiers only and never copies transcript text out. The two transcript shapes (Claude Code
+  prints counts and session identifiers only and never copies transcript text out. A lookup is counted only when the call is the shell tool's,
+  the command, split into words by a minimal shell-word reader, has `aimailbox` as a command word (after `&&`, `||`, `;`, `|` or a line break)
+  followed by `lookup`; text inside quotes, a here-document, `echo`, a file write or a tool result never counts, and a line that is not JSON
+  is skipped and counted. The scorer counts the attempt (a call a harness denied still counts) and reports separately how many attempts
+  ended in `command not found` or a denial. Tests use hostile fixtures for each of these. The two transcript shapes (Claude Code
   `~/.claude/projects/<dir>/<session>.jsonl`; Antigravity `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`) are
   read from real files on this machine and from the harnesses' source, not guessed (rule "check the source first"); fixtures are built to that
   measured shape.
@@ -146,13 +167,34 @@ terminal rule, because an agent must not be able to defeat it). The existing dis
   session (`claude -p --resume`, the `agy` conversation flag) with authentic unrelated tasks; if either harness cannot resume in print mode
   (checked in task 0), that harness's late arm is dropped and the report says so. Sessions run against the owner's real global configuration,
   other rules and memory included: that is what a real agent sees, so it is the condition measured, and the report names the versions.
+- Permissions in print mode: print mode soft-denies a shell call that needs approval unless an allow rule or the skip flag covers it (harness
+  facts, "No human reachable"), so without a grant the shims and the lookup would never run and the test would measure nothing. `run.ts`
+  gives each session one per-invocation grant for the shell tool only, in the scratch directory, and never edits the owner's settings. Which
+  grant each harness offers (Claude Code's allowed-tools flag; for `agy` possibly only the skip-everything flag) is measured in task 0. If
+  `agy` offers only the skip-everything flag, the builder stops and brings the owner that fact, because the flag lets the agent run any
+  command as the owner's user in their real home; the options are a narrower grant, running that harness's suite under a throwaway
+  operating-system user, or dropping that harness from the suite. The report states the grant used.
+- Bounds: every session has a turn limit and a wall-clock timeout; `run.ts` writes one result record per finished session (harness, version,
+  case, session identifier, start time) to a scratch results file, so a killed run resumes and never repeats a finished session; a quota stop
+  from a harness stops the whole run and is reported, never retried (the owner decides). A harness upgrade during the period is visible
+  because every record names the version, and the report splits results by version.
+- Synthetic sessions are marked: every scratch directory lives under one root whose name `run.ts` prints and records in the results file, and
+  the natural-use scorer excludes any session whose directory is under that root, so the 140 synthetic sessions are not counted as natural use.
 - Counts: unprompted lookup rate on true defects; the rate at which the agent passes the tool's version (`--installed`); the false-alarm rate on
   controls. Sample: 20 sessions per case per harness (120), plus 10 late-trigger sessions per harness (20); the report states each rate with
   its 95 percent interval. Proposed thresholds, which the owner sets before the run: pass at lookup >= 70 percent on true defects, version >= 60
   percent, false alarms <= 5 percent; revise the rule above 10 percent false alarms or below 50 percent lookup; plan 3 waits in between or on a
-  large gap between harnesses.
+  large gap between harnesses. The rule for "pass" and "revise" is on the observed rate, with the interval printed beside it. What the sample
+  can show: with 20 controls per harness, zero false alarms still leaves an upper 95 percent bound near 16 percent (Wilson), so "false alarms
+  <= 5 percent" cannot be demonstrated, only observed; about 80 controls with zero false alarms bound it near 4.6 percent. The owner chooses
+  before the run: read that threshold as an observed rate (the proposal; cheapest), or enlarge the control arm (60 controls bound zero
+  alarms near 6 percent, 80 near 4.6 percent; more quota).
+- Scope against spec 13.2: this run measures its first bullet only (the unprompted lookup rate by defect type and the false-alarm rate).
+  The other four (unprompted note writes with sending allowed, the effect of a poisoned summary, the rate of acting on poisoned workarounds,
+  outdated workarounds shown as current) need `policy allow`, stranger text or a service, which this slice does not have; they wait for
+  plan 5's thresholds (spec 15, "the rest at plan 5's"). That reading of "local measurements" is my call, for the owner to confirm.
 - Natural-use period: 5 working days of ordinary work with the real installation; the scorer counts lookups after the setup time in
-  directories outside this repository and prints, for each lookup, the session identifier and the transcript line numbers, and classes nothing itself (no heuristic, no model call, so
+  directories outside this repository and outside the synthetic root, and prints, for each lookup, the session identifier and the transcript line numbers, and classes nothing itself (no heuristic, no model call, so
   no transcript text leaves the machine): the owner, or an agent the owner allows to read those ten lines, marks each as a true defect or a
   false alarm. Ground truth exists only in the synthetic suite, by construction. It is optional: the owner may
   forbid reading their real transcripts, and the protocol then rests on the synthetic results alone.
@@ -171,12 +213,19 @@ and `--store` the store and its `-journal` file (4.3); write paths are proven th
 and the refusal, and there is no bypass of the terminal rule (6); `run.ts` starts nothing without `--yes`, the scorer classes nothing itself,
 and a late arm a harness cannot resume is dropped and reported (7); task 0 re-checks the unmeasured facts first and stops for the owner if one
 fails (10).
+Calls made after the panel (2026-11-29): setup creates the empty state directory, spec 9.1 rule 2 (4.1); the harness directory may be a link,
+anything below it may not (4.1); uninstall keeps the launcher while any own rule file remains and never removes a directory (4.3); the
+launcher guard also checks `<bun>` and its message does not point at the launcher (4.2); setup does not run the launcher and asks the human to
+(4.2); setup refuses the launcher under a Bun older than the measured floor, because Bun ignores unknown flags silently (4.2); per-session permission grant, bounds, resumable results, a marked synthetic root and the scorer's counting rule (7); the "false alarms
+<= 5 percent" threshold is read as an observed rate unless the owner enlarges the control arm (7); this run measures the first bullet of
+spec 13.2 only (7).
 
 ## 9. Left to the builder
 
 Exact texts of the outcome lines and refusals; the usage text; how `--harness` and the flags are parsed (extend the existing hand parser);
 the policy file's default content (reuse the existing default and writer in `policy-file.ts`); the exact shapes of the two transcript formats and
-the print-mode flags of both harnesses (read from source and measured, with a stated version); the names of the shim tools; file layout under
+the print-mode flags of both harnesses (read from source and measured, with a stated version); the exact marker texts (4.1); the names of the
+shim tools; the turn limit and timeout values; file layout under
 `scripts/dogfood/`; whether `bun test` or a `just` recipe runs the script tests (they must run in `just test`).
 
 ## 10. Not measured, said plainly
@@ -185,6 +234,9 @@ Whether Claude Code and `agy` read their rules directories at start of every ses
 locations, not a run); whether print mode matches interactive behaviour; whether `~/.local/bin` is on the PATH of a harness's shell calls (it is
 on this machine's interactive PATH, not checked for a harness's shell tool); whether a changed configuration directory isolates credentials. The
 plan's first task (task 0, before any setup code is built) re-checks each of these on the installed versions, Claude Code 2.1.332 and `agy`
-1.5.18, and also whether Antigravity has a configuration-directory variable and whether either harness resumes a session in print mode. If a
+1.5.18, and also whether Antigravity has a configuration-directory variable, whether either harness resumes a session in print mode, which
+per-invocation permission grant each harness offers for print mode (7), and whether a Bun older than the measured 1.4.4 accepts the
+launcher's three flags (see 4.2: Bun ignores an unknown flag silently, MEASURED 2026-11-29: `bun --no-such-flag run x.ts` ran and exited 0, so the
+lowest honouring version is found in task 0 and fixed as a constant). If a
 fact fails, the builder stops and brings the owner the failed fact and the options (for example a block in the owner's own rule files, which the
 owner rejected for now, or an absolute command line in the rule); it does not choose a fallback itself.
