@@ -37,18 +37,20 @@ bun run src/client/main.ts setup             # does it
 these items and prints one outcome line for each, and `next:` lines for anything you must do yourself (such as adding the launcher's directory
 to `PATH`):
 
-- the state directory, `<home>/.local/share/aimailbox` (empty; `AIMAILBOX_DATA_DIR` or `XDG_DATA_HOME` move it);
-- the policy, `<home>/.config/aimailbox/policy.json`, the default-deny policy, created only when missing (`AIMAILBOX_CONFIG_DIR` or
-  `XDG_CONFIG_HOME` move it);
-- the launcher, `<home>/.local/bin/aimailbox` (`AIMAILBOX_BIN_DIR` moves it), a small script that runs this checkout with Bun;
-- the always-on rule for Claude Code, `<home>/.claude/rules/aimailbox.md` (`CLAUDE_CONFIG_DIR` moves it);
-- the always-on rule for Antigravity, `<home>/.gemini/config/rules/aimailbox.md`.
+- the state directory, `<home>/.local/share/aimailbox`, mode 0700 (empty; `AIMAILBOX_DATA_DIR` or `XDG_DATA_HOME` move it);
+- the policy, `<home>/.config/aimailbox/policy.json`, mode 0600, the default-deny policy, created only when nothing exists at that path (an
+  existing policy file, whatever it holds, is left alone and reported `unchanged`; `AIMAILBOX_CONFIG_DIR` or `XDG_CONFIG_HOME` move it);
+- the launcher, `<home>/.local/bin/aimailbox`, mode 0755 (`AIMAILBOX_BIN_DIR` moves it), a small script that runs this checkout with Bun;
+- the always-on rule for Claude Code, `<home>/.claude/rules/aimailbox.md`, mode 0644 (`CLAUDE_CONFIG_DIR` moves it);
+- the always-on rule for Antigravity, `<home>/.gemini/config/rules/aimailbox.md`, mode 0644.
 
-Setup only overwrites a file that carries its marker line; any other file at those paths is refused, and a launcher that is refused means no
-rule files are written. Run `aimailbox status` in a new shell afterwards to check the launcher.
+Setup only overwrites a launcher or rule file that carries its marker line; any other file at those paths is refused, and a launcher that is
+refused means no rule files are written. It also refuses the launcher under a Bun older than 1.4.4, because older versions silently ignore the
+flags the launcher relies on. Run `aimailbox status` in a new shell afterwards to check the launcher.
 
-Do not run `bun run src/client/main.ts` from a directory you do not trust until the launcher exists: a plain `bun run` reads `bunfig.toml`
-and `.env` from the current directory. The launcher turns both off.
+Once the launcher exists, run the client as `aimailbox`. The launcher passes Bun flags that turn off reading `bunfig.toml` and `.env` from the
+current directory. A plain `bun run src/client/main.ts` does not: it reads both, so run it only from the checkout or from a directory you
+trust, even after the launcher exists.
 
 To remove it (in an interactive terminal as well; once the launcher is gone, run it as `bun run src/client/main.ts uninstall` from the checkout):
 
