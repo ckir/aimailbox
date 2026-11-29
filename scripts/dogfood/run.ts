@@ -89,10 +89,15 @@ export const AGY_GRANT_ARGS = ["--dangerously-skip-permissions"] as const;
 
 /**
  * Facts F14: `agy --help` lists `--print-timeout` ("optional time limit for print mode; 0 waits
- * until the turn completes"), used for every agy call in addition to the outer timeout. There is
- * no turn-limit flag for agy (F14), so this and the outer timeout are its only bounds.
+ * until the turn completes"), used for every agy call in addition to the outer timeout. Its value
+ * is a Go duration, unit required (measured 2026-11-29, ruling R12): `540s` works, a bare `540`
+ * is rejected with "missing unit in duration". There is no turn-limit flag for agy (F14), so this
+ * and the outer timeout are its only bounds.
  */
-export const AGY_PRINT_TIMEOUT_ARGS = ["--print-timeout", "<seconds>"] as const;
+export const AGY_PRINT_TIMEOUT_ARGS = [
+	"--print-timeout",
+	"<duration>",
+] as const;
 
 /** Facts F14: both print their version inside the sandbox, with no login and no model call. */
 export const CLAUDE_VERSION_ARGS = ["--version"] as const;
@@ -536,7 +541,7 @@ function agyTurn(
 				"<conversation id>": sessionId,
 			});
 	const bound = fill(AGY_PRINT_TIMEOUT_ARGS, {
-		"<seconds>": String(printTimeoutSeconds),
+		"<duration>": `${printTimeoutSeconds}s`,
 	});
 	return agyCommand([...args, ...bound, ...AGY_GRANT_ARGS]);
 }
@@ -551,11 +556,14 @@ function versionCommand(plan: Plan, harness: Harness): string[] {
 	];
 }
 
-/** The first line of a successful `--version` call, when it is plain printable text. */
+/** The version token of a successful `--version` call, or undefined when there is none. */
 function versionLine(result: SpawnResult): string | undefined {
 	if (result.exit !== 0 || result.timedOut) return undefined;
-	const line = (result.stdout.split("\n")[0] ?? "").trim();
-	return /^[ -~]{1,80}$/.test(line) ? line : undefined;
+	// Ruling R13: the first whitespace-separated token only (`2.1.332` from `2.1.332 (Claude
+	// Code)`, facts F14), and only when the scorer's safe() (score.ts:507-512) can print it.
+	const token =
+		(result.stdout.split("\n")[0] ?? "").trim().split(/\s+/)[0] ?? "";
+	return /^[A-Za-z0-9._-]{1,80}$/.test(token) ? token : undefined;
 }
 
 const SAFE_ID = /^[A-Za-z0-9._-]{1,80}$/;

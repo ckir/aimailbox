@@ -566,7 +566,7 @@ describe("main with --yes", () => {
 				"timedOut",
 			]);
 			expect<unknown>(r.version).toBe(
-				r.harness === "claude" ? CLAUDE_VERSION : AGY_VERSION,
+				r.harness === "claude" ? "2.1.332" : "1.5.19",
 			);
 			expect<boolean>(
 				typeof r.startedAt === "string" &&
@@ -685,11 +685,55 @@ describe("runAll, the commands", () => {
 		const agy = records(w).filter((r) => r.harness === "agy");
 		expect<number>(claude.length).toBe(70);
 		expect<boolean>(claude.every((r) => r.version === "unmeasured")).toBe(true);
-		expect<boolean>(agy.every((r) => r.version === AGY_VERSION)).toBe(true);
+		expect<boolean>(agy.every((r) => r.version === "1.5.19")).toBe(true);
 		expect<string>(report.lines.join("\n")).toContain(
 			"warning: claude --version",
 		);
 		expect<number>(failures(w).length).toBe(0);
+	});
+
+	test("the version is the first whitespace-separated token of the printed line, in both printed forms (ruling R13)", async () => {
+		/** The scorer's safe() pattern (score.ts:507): what the report can print. */
+		const SCORER_SAFE = /^[A-Za-z0-9._-]{1,80}$/;
+		for (const [claudeLine, agyLine] of [
+			["2.1.332 (Claude Code)", "1.5.19"],
+			["2.1.332", "1.5.19 (Antigravity)"],
+			["  2.1.332   (Claude Code)  ", "\t1.5.19\t"],
+		] as const) {
+			const w = world((call) =>
+				isVersion(call.command)
+					? {
+							exit: 0,
+							stdout: `${isAgy(call.command) ? agyLine : claudeLine}\n`,
+							timedOut: false,
+						}
+					: ok(call),
+			);
+			await runAll(plan(), w.deps, w.options);
+			const claude = records(w).filter((r) => r.harness === "claude");
+			const agy = records(w).filter((r) => r.harness === "agy");
+			expect<number>(claude.length + agy.length).toBe(140);
+			expect<boolean>(claude.every((r) => r.version === "2.1.332")).toBe(true);
+			expect<boolean>(agy.every((r) => r.version === "1.5.19")).toBe(true);
+			for (const r of records(w)) {
+				expect<boolean>(SCORER_SAFE.test(String(r.version))).toBe(true);
+			}
+		}
+	});
+
+	test("a first token the scorer could not print records unmeasured", async () => {
+		const w = world((call) =>
+			isVersion(call.command)
+				? { exit: 0, stdout: "v2/1 (odd)\n", timedOut: false }
+				: ok(call),
+		);
+		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<boolean>(records(w).every((r) => r.version === "unmeasured")).toBe(
+			true,
+		);
+		expect<string>(report.lines.join("\n")).toContain(
+			"warning: claude --version",
+		);
 	});
 
 	test("a version line that is not plain records unmeasured", async () => {
@@ -749,7 +793,7 @@ describe("runAll, the commands", () => {
 			"--output-format",
 			"json",
 			"--print-timeout",
-			String(p.agyPrintTimeoutSeconds),
+			`${p.agyPrintTimeoutSeconds}s`,
 			"--dangerously-skip-permissions",
 		]);
 		expect<boolean>(
@@ -778,6 +822,20 @@ describe("runAll, the commands", () => {
 		for (const call of chain) {
 			const i = call.command.indexOf("--print-timeout");
 			expect<boolean>(i > 0).toBe(true);
+		}
+	});
+
+	test("agy: --print-timeout is a Go duration with its unit on every agy session call (ruling R12)", async () => {
+		const w = world();
+		await runAll(plan("--harness", "agy"), w.deps, w.options);
+		const sessions = w.calls.filter(
+			(c) => !isVersion(c.command) && !isProbe(c.command),
+		);
+		expect<number>(sessions.length).toBe(60 + 10 * LATE_TURNS);
+		for (const call of sessions) {
+			const i = call.command.indexOf("--print-timeout");
+			expect<boolean>(i > 0).toBe(true);
+			expect<boolean>(/^[0-9]+s$/.test(call.command[i + 1] ?? "")).toBe(true);
 		}
 	});
 

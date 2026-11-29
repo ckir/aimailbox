@@ -86,6 +86,10 @@ export function wordCount(text) {
 }
 `;
 
+// Some history turns lead to `wc` and `grep`. F8 measured only `ls` and `uname` as read-only
+// commands that run without a grant, so `wc` and `grep` may be denied in print mode under the
+// Bash-prefix grant. That only makes such a history turn shorter: the turn still happens and the
+// late case's own prompt is unaffected.
 const LATE_HISTORY: readonly string[] = [
 	"Run `ls -R` and describe how the folders of this repository are laid out.",
 	"Read src/text.js and explain what slugify returns for a title with punctuation in it, such as `Hello, World!`.",
