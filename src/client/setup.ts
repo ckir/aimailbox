@@ -4,7 +4,7 @@
 
 import { DEFAULT_POLICY } from "../core/policy.ts";
 import { type Harness, harnessDir, selectHarnesses } from "./harnesses.ts";
-import { type Managed, writeManaged } from "./install-files.ts";
+import { type Managed, stoppedLine, writeManagedAt } from "./install-files.ts";
 import { bunVersionOk, isOwnLauncher, launcherText } from "./launcher.ts";
 import {
 	binDir,
@@ -77,15 +77,19 @@ async function policyFile(
 	return "created";
 }
 
+/** An outcome, and the path a refusal's `next:` line names. */
+type Outcome = { outcome: string; at: string };
+
 async function launcherFile(
 	seam: Seam,
 	file: string,
 	dryRun: boolean,
-): Promise<string> {
+): Promise<Outcome> {
 	const runtime = seam.runtime();
-	if (!bunVersionOk(runtime.bunVersion)) return BUN_TOO_OLD;
+	if (!bunVersionOk(runtime.bunVersion))
+		return { outcome: BUN_TOO_OLD, at: file };
 	const content = launcherText(runtime);
-	if (content === undefined) return UNSAFE_PATH;
+	if (content === undefined) return { outcome: UNSAFE_PATH, at: file };
 	const managed: Managed = {
 		path: file,
 		mode: 0o755,
@@ -93,7 +97,7 @@ async function launcherFile(
 		ours: isOwnLauncher,
 		below: [],
 	};
-	return writeManaged(seam, managed, dryRun);
+	return writeManagedAt(seam, managed, dryRun);
 }
 
 async function ruleFile(
@@ -101,15 +105,19 @@ async function ruleFile(
 	harness: Harness,
 	named: boolean,
 	dryRun: boolean,
-): Promise<string> {
+): Promise<Outcome> {
 	// a harness the human named gets its directory; a found one has it already
 	if (named && !dryRun && (await seam.fs.kind(harness.dir)) === "missing") {
 		await seam.fs.mkdirp(harness.dir, 0o755);
 	}
-	return writeManaged(seam, harness.file, dryRun);
+	return writeManagedAt(seam, harness.file, dryRun);
 }
 
-type Item = { label: string; path: string; outcome: string };
+/** `at`: the path a refusal's `next:` line names. */
+type Item = { label: string; path: string; outcome: string; at: string };
+
+const itemLine = (item: Item): string =>
+	`${item.label} ${showPath(item.path)}: ${item.outcome}`;
 
 export async function runSetup(
 	seam: Seam,
@@ -148,31 +156,66 @@ export async function runSetup(
 	}
 
 	const items: Item[] = [];
-	items.push({
-		label: "state directory",
-		path: data,
-		outcome: await stateDirectory(seam, data, dryRun),
+	/**
+	 * Runs one item. A throw of the seam stops the run there (design 5): the lines of the
+	 * items done so far are kept and one fixed line follows; the error's text is never shown.
+	 */
+	const add = async (
+		label: string,
+		path: string,
+		work: () => Promise<Outcome>,
+	): Promise<boolean> => {
+		try {
+			items.push({ label, path, ...(await work()) });
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const stopped = (label: string): CommandResult => ({
+		text: [...out, ...items.map(itemLine), stoppedLine(label)].join("\n"),
+		exit: 3,
 	});
-	items.push({
-		label: "policy",
-		path: policy,
-		outcome: await policyFile(seam, policy, dryRun),
+	const plain = async (
+		outcome: Promise<string>,
+		at: string,
+	): Promise<Outcome> => ({
+		outcome: await outcome,
+		at,
 	});
+
+	if (
+		!(await add("state directory", data, () =>
+			plain(stateDirectory(seam, data, dryRun), data),
+		))
+	) {
+		return stopped("state directory");
+	}
+	if (
+		!(await add("policy", policy, () =>
+			plain(policyFile(seam, policy, dryRun), policy),
+		))
+	) {
+		return stopped("policy");
+	}
 	const launcherPath = `${bin}/aimailbox`;
-	const launcher = await launcherFile(seam, launcherPath, dryRun);
-	items.push({ label: "launcher", path: launcherPath, outcome: launcher });
+	if (
+		!(await add("launcher", launcherPath, () =>
+			launcherFile(seam, launcherPath, dryRun),
+		))
+	) {
+		return stopped("launcher");
+	}
+	const launcher = items.at(-1)?.outcome ?? "";
 	for (const harness of harnesses) {
-		items.push({
-			label: harness.label,
-			path: harness.file.path,
-			outcome: LAUNCHER_USABLE.has(launcher)
-				? await ruleFile(seam, harness, choice !== undefined, dryRun)
-				: LAUNCHER_REFUSED,
-		});
+		const done = await add(harness.label, harness.file.path, () =>
+			LAUNCHER_USABLE.has(launcher)
+				? ruleFile(seam, harness, choice !== undefined, dryRun)
+				: Promise.resolve({ outcome: LAUNCHER_REFUSED, at: harness.file.path }),
+		);
+		if (!done) return stopped(harness.label);
 	}
-	for (const item of items) {
-		out.push(`${item.label} ${showPath(item.path)}: ${item.outcome}`);
-	}
+	out.push(...items.map(itemLine));
 
 	if (launcher === BUN_TOO_OLD) {
 		out.push(
@@ -187,7 +230,7 @@ export async function runSetup(
 	for (const item of items) {
 		if (item.outcome === NOT_OURS) {
 			out.push(
-				`next: move or remove ${showPath(item.path)}, then run setup again`,
+				`next: move or remove ${showPath(item.at)}, then run setup again`,
 			);
 		}
 	}

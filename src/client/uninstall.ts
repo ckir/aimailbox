@@ -9,7 +9,12 @@ import {
 	ruleFile,
 	selectHarnesses,
 } from "./harnesses.ts";
-import { isOwn, type Managed, removeManaged } from "./install-files.ts";
+import {
+	isOwn,
+	type Managed,
+	removeManaged,
+	stoppedLine,
+} from "./install-files.ts";
 import { isOwnLauncher } from "./launcher.ts";
 import { binDir, NO_HOME, policyPath, showPath, storePath } from "./paths.ts";
 import { countPolicyRules } from "./policy-file.ts";
@@ -109,7 +114,7 @@ export async function runUninstall(
 	if (policy === undefined || store === undefined || bin === undefined) {
 		return { text: NO_HOME, exit: 3 };
 	}
-	// a harness the human named needs its directory; with none named, a home is needed to say which were looked for
+	// a harness the human named needs its directory; with none named, one without a directory is not selected
 	const named: HarnessName[] =
 		choice === undefined || choice === "none"
 			? []
@@ -139,57 +144,69 @@ export async function runUninstall(
 	const launcherOurs = await isOwn(seam, launcher);
 
 	const items: Item[] = [];
+	const line = (item: Item): string =>
+		`${item.label} ${showPath(item.path)}: ${item.outcome}`;
+	/**
+	 * Runs one item. A throw of the seam stops the run there (design 5): the lines of the
+	 * items done so far are kept and one fixed line follows; the error's text is never shown.
+	 */
+	const add = async (
+		label: string,
+		path: string,
+		work: () => Promise<string>,
+	): Promise<boolean> => {
+		try {
+			items.push({ label, path, outcome: await work() });
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const stopped = (label: string): CommandResult => ({
+		text: [...items.map(line), stoppedLine(label)].join("\n"),
+		exit: 3,
+	});
+
 	const gone = new Set<HarnessName>();
 	for (const harness of harnesses) {
-		const outcome = await removeManaged(seam, harness.file, dryRun);
-		if (outcome === "removed" || outcome === "would remove") {
-			gone.add(harness.name);
-		}
-		items.push({ label: harness.label, path: harness.file.path, outcome });
+		const done = await add(harness.label, harness.file.path, async () => {
+			const outcome = await removeManaged(seam, harness.file, dryRun);
+			if (outcome === "removed" || outcome === "would remove") {
+				gone.add(harness.name);
+			}
+			return outcome;
+		});
+		if (!done) return stopped(harness.label);
 	}
 
 	const remaining = NAMES.filter(
 		(name) => ownBefore.get(name) === true && !gone.has(name),
 	);
-	let launcherOutcome: string;
-	if (launcherOurs && choice === "none") {
-		launcherOutcome = "kept (--harness none)";
-	} else if (launcherOurs && remaining.length > 0) {
-		launcherOutcome = `kept (an own rule file remains: ${remaining.join(", ")})`;
-	} else {
-		launcherOutcome = await removeManaged(seam, launcher, dryRun);
-	}
-	items.push({
-		label: "launcher",
-		path: launcherPath,
-		outcome: launcherOutcome,
+	const launcherDone = await add("launcher", launcherPath, async () => {
+		if (launcherOurs && choice === "none") return "kept (--harness none)";
+		if (launcherOurs && remaining.length > 0) {
+			return `kept (an own rule file remains: ${remaining.join(", ")})`;
+		}
+		return removeManaged(seam, launcher, dryRun);
 	});
+	if (!launcherDone) return stopped("launcher");
 
-	items.push({
-		label: "policy",
-		path: policy,
-		outcome: options.policy
-			? await removeFile(seam, policy, dryRun, describePolicy)
-			: KEPT,
-	});
+	const policyDone = await add("policy", policy, async () =>
+		options.policy ? removeFile(seam, policy, dryRun, describePolicy) : KEPT,
+	);
+	if (!policyDone) return stopped("policy");
 
 	const journal = `${store}-journal`;
-	items.push({
-		label: "store",
-		path: store,
-		outcome: options.store
-			? await removeFile(seam, store, dryRun, describeStore)
-			: KEPT,
-	});
-	items.push({
-		label: "store journal",
-		path: journal,
-		outcome: options.store ? await removeFile(seam, journal, dryRun) : KEPT,
-	});
-
-	const out = items.map(
-		(item) => `${item.label} ${showPath(item.path)}: ${item.outcome}`,
+	const storeDone = await add("store", store, async () =>
+		options.store ? removeFile(seam, store, dryRun, describeStore) : KEPT,
 	);
+	if (!storeDone) return stopped("store");
+	const journalDone = await add("store journal", journal, async () =>
+		options.store ? removeFile(seam, journal, dryRun) : KEPT,
+	);
+	if (!journalDone) return stopped("store journal");
+
+	const out = items.map(line);
 	const refused = items.some((item) => item.outcome.startsWith("refused"));
 	return { text: out.join("\n"), exit: refused ? 1 : 0 };
 }

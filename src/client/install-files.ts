@@ -21,7 +21,13 @@ export type Managed = {
 type State =
 	| { state: "missing" }
 	| { state: "own"; text: string }
-	| { state: "refused" };
+	/** `at`: the first path that failed its check, a below-directory or the file itself. */
+	| { state: "refused"; at: string };
+
+/** The last line of a setup or uninstall that a seam throw stopped at `label`; no error text. */
+export function stoppedLine(label: string): string {
+	return `stopped at ${label}: the client failed; the items above were done, nothing else was changed; run it again after fixing the cause`;
+}
 
 function dirname(path: string): string {
 	const cut = path.lastIndexOf("/");
@@ -33,20 +39,45 @@ async function inspect(seam: Seam, file: Managed): Promise<State> {
 	for (const directory of file.below) {
 		const kind = await seam.fs.kind(directory);
 		if (kind === "missing") return { state: "missing" }; // the rest are missing too
-		if (kind !== "directory") return { state: "refused" };
+		if (kind !== "directory") return { state: "refused", at: directory };
 	}
+	const refused: State = { state: "refused", at: file.path };
 	const kind = await seam.fs.kind(file.path);
 	if (kind === "missing") return { state: "missing" };
-	if (kind !== "file") return { state: "refused" };
+	if (kind !== "file") return refused;
 	let text: string | undefined | "too-long";
 	try {
 		text = await seam.fs.readText(file.path, READ_CAP);
 	} catch {
-		return { state: "refused" };
+		return refused;
 	}
 	if (text === undefined) return { state: "missing" }; // vanished since the kind check
-	if (text === "too-long" || !file.ours(text)) return { state: "refused" };
+	if (text === "too-long" || !file.ours(text)) return refused;
 	return { state: "own", text };
+}
+
+/**
+ * The outcome of `writeManaged`, and with a refusal the path to move or remove: the first
+ * below-directory that is not a real directory, else the file itself.
+ */
+export async function writeManagedAt(
+	seam: Seam,
+	file: Managed,
+	dryRun: boolean,
+): Promise<{ outcome: string; at: string }> {
+	const found = await inspect(seam, file);
+	if (found.state === "refused") return { outcome: REFUSED, at: found.at };
+	const at = file.path;
+	if (found.state === "missing") {
+		if (dryRun) return { outcome: "would create", at };
+		await seam.fs.mkdirp(dirname(file.path), 0o755);
+		await seam.fs.writeTextAtomic(file.path, file.content, file.mode);
+		return { outcome: "created", at };
+	}
+	if (found.text === file.content) return { outcome: "unchanged", at };
+	if (dryRun) return { outcome: "would update", at };
+	await seam.fs.writeTextAtomic(file.path, file.content, file.mode);
+	return { outcome: "updated", at };
 }
 
 /** `created`, `updated`, `unchanged`, their `would ...` forms when dry, or the refusal. */
@@ -55,18 +86,7 @@ export async function writeManaged(
 	file: Managed,
 	dryRun: boolean,
 ): Promise<string> {
-	const found = await inspect(seam, file);
-	if (found.state === "refused") return REFUSED;
-	if (found.state === "missing") {
-		if (dryRun) return "would create";
-		await seam.fs.mkdirp(dirname(file.path), 0o755);
-		await seam.fs.writeTextAtomic(file.path, file.content, file.mode);
-		return "created";
-	}
-	if (found.text === file.content) return "unchanged";
-	if (dryRun) return "would update";
-	await seam.fs.writeTextAtomic(file.path, file.content, file.mode);
-	return "updated";
+	return (await writeManagedAt(seam, file, dryRun)).outcome;
 }
 
 /** `removed`, `would remove`, `absent` or the refusal. */

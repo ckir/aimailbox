@@ -104,6 +104,19 @@ describe("isOwnAgyRule", () => {
 		expect<unknown>(isOwnAgyRule(`---\n${MARKER}\n---\nrule\n`)).toBe(false);
 	});
 
+	test("false when the first line is not ---, even with a frontmatter-like block after it", () => {
+		expect<unknown>(isOwnAgyRule(`x\n---\n${MARKER}\nrule\n`)).toBe(false);
+		expect<unknown>(
+			isOwnAgyRule(`x\n---\ntrigger: always_on\n---\n${MARKER}\n`),
+		).toBe(false);
+	});
+
+	test("false with the marker after a second --- : the closing delimiter is the first --- after line 0", () => {
+		expect<unknown>(
+			isOwnAgyRule(`---\ntrigger: always_on\n---\nother\n---\n${MARKER}\n`),
+		).toBe(false);
+	});
+
 	test("false with the marker one line after the closing ---", () => {
 		expect<unknown>(
 			isOwnAgyRule(`---\ntrigger: always_on\n---\nother\n${MARKER}\n`),

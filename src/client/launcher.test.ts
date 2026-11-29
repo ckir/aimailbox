@@ -306,7 +306,8 @@ describe("the hostile directory", () => {
 });
 
 // The launcher also passes --tsconfig-override=<checkout>/tsconfig.json, because the design
-// asks for it (spec section 4.2), but no test here can fail without it: MEASURED 2026-11-29
-// (Bun 1.4.4), a tsconfig.json with a `paths` remap in the working directory does not change
-// how a script in another directory resolves its imports, so the flag is defence in depth.
-// There is deliberately no test or mutant for it.
+// asks for it (spec section 4.2), but no behavioural test here can fail without it (the three
+// tests that pin the launcher text do): MEASURED 2026-11-29 (Bun 1.4.4), a tsconfig.json with a
+// `paths` remap in the working directory does not change how a script in another directory
+// resolves its imports, so the flag is defence in depth. There is deliberately no behavioural
+// test or mutant for it.

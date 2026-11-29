@@ -989,3 +989,45 @@ describe("no home", () => {
 		expect<unknown>(result).toEqual({ text: NO_HOME, exit: 3 });
 	});
 });
+
+describe("a seam that fails halfway", () => {
+	test("a kind that throws at the second item stops there: the first item is removed, nothing else changes, exit 3", async () => {
+		const p = place();
+		await installed(p);
+		age(p.home);
+		const base = seamFor(p);
+		// the agy rule's path turns unreadable once the Claude rule is gone (for example EACCES)
+		const failing: Seam = {
+			...base,
+			fs: {
+				...base.fs,
+				async kind(file) {
+					if (file === p.agyRule && !exists(p.claudeRule)) {
+						throw new Error("permission denied");
+					}
+					return base.fs.kind(file);
+				},
+			},
+		};
+		const before = snapshot(p.home).filter(
+			(entry) => !entry.startsWith(`${p.claudeRule} `),
+		);
+		const result = await runUninstall(failing, {
+			...FULL,
+			policy: true,
+			store: true,
+		});
+		expect<unknown>(lines(result.text)).toEqual([
+			`rule (claude) ${p.claudeRule}: removed`,
+			"stopped at rule (agy): the client failed; the items above were done, nothing else was changed; run it again after fixing the cause",
+		]);
+		expect<unknown>(result.exit).toBe(3);
+		expect<unknown>(result.text.includes("permission denied")).toBe(false);
+		expect<unknown>(exists(p.claudeRule)).toBe(false);
+		// only the Claude rule went (its directory's mtime changed with it)
+		const dirOf = path.dirname(p.claudeRule);
+		const strip = (entries: string[]): string[] =>
+			entries.filter((entry) => !entry.startsWith(`${dirOf} `));
+		expect<unknown>(strip(snapshot(p.home))).toEqual(strip(before));
+	});
+});

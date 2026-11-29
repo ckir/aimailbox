@@ -579,13 +579,34 @@ describe("a rule item that is not ours", () => {
 			`launcher ${p.launcher}: created`,
 			`rule (claude) ${p.claudeRule}: refused (not a file setup owns)`,
 			`rule (agy) ${p.agyRule}: created`,
-			`next: move or remove ${p.claudeRule}, then run setup again`,
+			`next: move or remove ${p.claude}/rules, then run setup again`,
 			STATUS_NEXT,
 		]);
 		expect<unknown>(result.exit).toBe(1);
 		expect<unknown>(fs.readdirSync(`${p.dir}/elsewhere`)).toEqual([]);
 		expect<unknown>(fs.readlinkSync(`${p.claude}/rules`)).toBe(
 			`${p.dir}/elsewhere`,
+		);
+	});
+
+	test("the next line names the first directory below the harness directory that is not a real one", async () => {
+		const p = place();
+		bothHarnesses(p);
+		fs.mkdirSync(`${p.dir}/elsewhere`);
+		fs.symlinkSync(`${p.dir}/elsewhere`, `${p.agy}/config`);
+		const first = await runSetup(seamFor(p), { dryRun: true });
+		expect<unknown>(lines(first.text)).toContain(
+			`next: move or remove ${p.agy}/config, then run setup again`,
+		);
+		fs.unlinkSync(`${p.agy}/config`);
+		fs.mkdirSync(`${p.agy}/config`);
+		fs.writeFileSync(`${p.agy}/config/rules`, "a file, not a directory\n");
+		const second = await runSetup(seamFor(p), { dryRun: true });
+		expect<unknown>(lines(second.text)).toContain(
+			`next: move or remove ${p.agy}/config/rules, then run setup again`,
+		);
+		expect<unknown>(second.text.includes(`move or remove ${p.agyRule}`)).toBe(
+			false,
 		);
 	});
 
@@ -852,8 +873,18 @@ describe("the terminal and the home", () => {
 	});
 });
 
-describe("a failing file system", () => {
-	test("a writeTextAtomic that throws gives a thrown error", async () => {
+const stoppedAt = (label: string): string =>
+	`stopped at ${label}: the client failed; the items above were done, nothing else was changed; run it again after fixing the cause`;
+
+/** Every entry below `dir`, without following links, as sorted relative paths. */
+function tree(dir: string): string[] {
+	return snapshot(dir).map(
+		(entry) => entry.slice(dir.length + 1).split(" ")[0] ?? "",
+	);
+}
+
+describe("a seam that fails halfway", () => {
+	test("a writeTextAtomic that throws stops at the policy, after the state directory, exit 3", async () => {
 		const p = place();
 		bothHarnesses(p);
 		const base = seamFor(p);
@@ -866,8 +897,73 @@ describe("a failing file system", () => {
 				},
 			},
 		};
-		await expect(runSetup(failing, { dryRun: false })).rejects.toThrow(
-			"disk full",
+		const result = await runSetup(failing, { dryRun: false });
+		expect<unknown>(lines(result.text)).toEqual([
+			`state directory ${p.data}: created`,
+			stoppedAt("policy"),
+		]);
+		expect<unknown>(result.exit).toBe(3);
+		expect<unknown>(result.text.includes("disk full")).toBe(false);
+		expect<unknown>(exists(p.policy)).toBe(false);
+		expect<unknown>(exists(p.launcher)).toBe(false);
+	});
+
+	test("~/.local/bin a regular file: the state directory and the policy are created, then it stops at the launcher", async () => {
+		const p = place();
+		bothHarnesses(p);
+		fs.mkdirSync(path.dirname(p.bin), { recursive: true });
+		fs.writeFileSync(p.bin, "not a directory\n");
+		const before = tree(p.home);
+		const result = await runSetup(seamFor(p), { dryRun: false });
+		expect<unknown>(lines(result.text)).toEqual([
+			`state directory ${p.data}: created`,
+			`policy ${p.policy}: created`,
+			stoppedAt("launcher"),
+		]);
+		expect<unknown>(result.exit).toBe(3);
+		expect<unknown>(fs.readFileSync(p.bin, "utf8")).toBe("not a directory\n");
+		// nothing besides the two items (and their parent directories) changed
+		expect<unknown>(tree(p.home).sort()).toEqual(
+			[
+				...before,
+				".config",
+				".config/aimailbox",
+				".config/aimailbox/policy.json",
+				".local/share",
+				".local/share/aimailbox",
+			].sort(),
+		);
+	});
+
+	test("a dangling ~/.claude with --harness claude stops at the rule, after the launcher was written", async () => {
+		const p = place();
+		fs.symlinkSync(`${p.dir}/nowhere`, p.claude);
+		const before = tree(p.home);
+		const result = await runSetup(seamFor(p), {
+			harness: "claude",
+			dryRun: false,
+		});
+		expect<unknown>(lines(result.text)).toEqual([
+			`state directory ${p.data}: created`,
+			`policy ${p.policy}: created`,
+			`launcher ${p.launcher}: created`,
+			stoppedAt("rule (claude)"),
+		]);
+		expect<unknown>(result.exit).toBe(3);
+		expect<unknown>(exists(`${p.dir}/nowhere`)).toBe(false);
+		expect<unknown>(fs.readlinkSync(p.claude)).toBe(`${p.dir}/nowhere`);
+		expect<unknown>(tree(p.home).sort()).toEqual(
+			[
+				...before,
+				".config",
+				".config/aimailbox",
+				".config/aimailbox/policy.json",
+				".local",
+				".local/bin",
+				".local/bin/aimailbox",
+				".local/share",
+				".local/share/aimailbox",
+			].sort(),
 		);
 	});
 });

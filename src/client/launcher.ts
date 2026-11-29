@@ -52,8 +52,9 @@ export function launcherText(runtime: Runtime): string | undefined {
 		"  exit 3",
 		"fi",
 		// --tsconfig-override is here because the design asks for it, but removing it fails no
-		// test: MEASURED 2026-11-29 (Bun 1.4.4), a tsconfig.json with a `paths` remap in the
-		// working directory does not change how a script in another directory resolves imports.
+		// behavioural test (only the tests that pin this text): MEASURED 2026-11-29 (Bun 1.4.4), a
+		// tsconfig.json with a `paths` remap in the working directory does not change how a script
+		// in another directory resolves imports.
 		// --no-env-file and --config=/dev/null are the flags the hostile-directory test proves.
 		`exec ${bun} --no-env-file --config=/dev/null --tsconfig-override=${tsconfig} run ${main} "$@"`,
 		"",

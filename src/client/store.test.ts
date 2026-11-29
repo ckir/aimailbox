@@ -694,6 +694,47 @@ describe("countStore: counting without opening for writes", () => {
 		});
 	});
 
+	test("an existing directory without the file is unreadable and nothing is created in it", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+		expect<unknown>(fs.readdirSync(path.dirname(dbPath))).toEqual([]);
+	});
+
+	test("a store with a hot rollback journal is unreadable, and the store and the journal stay as they are", () => {
+		// A writer's transaction copied half-way (its pages spilled to the file), next to a
+		// valid store: the copy has a hot journal that only a writable open would roll back.
+		const live = path.join(dir, "live", "store.db");
+		fs.mkdirSync(path.dirname(live), { recursive: true });
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const writer = new Database(live);
+		writer.run("PRAGMA user_version = 1");
+		writer.run("CREATE TABLE filler (x TEXT)");
+		for (let i = 0; i < 200; i += 1) {
+			writer.run("INSERT INTO filler VALUES (?)", ["a".repeat(500)]);
+		}
+		writer.run("PRAGMA cache_size = 1");
+		writer.run("BEGIN");
+		writer.run("UPDATE filler SET x = 'b'");
+		fs.copyFileSync(live, dbPath);
+		fs.copyFileSync(`${live}-journal`, `${dbPath}-journal`);
+		writer.run("ROLLBACK");
+		writer.close();
+		const sized = (file: string): string =>
+			`${fs.statSync(file).size} ${fingerprint(file)}`;
+		const before = [sized(dbPath), sized(`${dbPath}-journal`)];
+		expect<unknown>(fs.statSync(`${dbPath}-journal`).size > 0).toBe(true);
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+		expect<unknown>([sized(dbPath), sized(`${dbPath}-journal`)]).toEqual(
+			before,
+		);
+	});
+
 	test("a missing file is unreadable and none is created", () => {
 		expect<unknown>(countStore(dbPath)).toEqual({
 			ok: false,
