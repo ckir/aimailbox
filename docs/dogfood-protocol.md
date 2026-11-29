@@ -311,6 +311,13 @@ with the interval printed beside it, under the staged rule: 20 controls first, 4
 - Only the two tmpfs mounts (the home and `/tmp`) are capped, at 256 MiB each. Disk space in the bound scratch directories, the process
   count and CPU are NOT limited (no cgroups or rlimits are applied), so a runaway agent can fill the disk or load the machine until its
   timeout. The standard output of a sandbox is read without a byte cap.
+- The writable layer of the overlays over the real Claude Code and Antigravity configuration directories (bwrap `--tmp-overlay`) is not
+  covered by the 256 MiB cap on the home and `/tmp` tmpfs mounts; it is memory-backed, so an agent with all approvals can use more memory
+  through it until its timeout. Measured on 2026-11-29 (bubblewrap 0.11.1, a scratch directory under `/tmp` as the overlay source): `df`
+  inside reported the overlay at 12596858880 bytes, the size of an uncapped tmpfs on that machine (half its memory); a 300 MiB write into
+  the overlay succeeded while it was mounted below a tmpfs capped at 256 MiB, which still showed nothing used; the overlay source on the
+  host was unchanged; and bwrap refuses `--size` before `--tmp-overlay` ("--size must be followed by --tmpfs"), so the cap cannot be set
+  there.
 - Outbound network access is not restricted: an agent with all approvals can use the whole internet and any network the machine can reach,
   and can send its own credential, or anything it can read, anywhere it can reach.
 - Services on the host that listen on all interfaces can still be reachable through a host address that is not copied into the sandbox, for
