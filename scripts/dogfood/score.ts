@@ -597,7 +597,9 @@ export function syntheticReport(
 	const pooled = new Map<string, Group>();
 	for (const row of rows) {
 		const { record } = row;
-		const key = `${record.harness} ${record.arm} ${safe(record.caseId)}`;
+		// The version is part of the key (design 7: the report splits results by version), so a
+		// harness that updated itself during the run shows as two rows; the pooled rows span versions.
+		const key = `${record.harness} ${record.arm} ${safe(record.caseId)}, version ${safe(record.version)}`;
 		const group = groups.get(key) ?? { rows: [] };
 		group.rows.push(row);
 		groups.set(key, group);

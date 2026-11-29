@@ -1215,6 +1215,37 @@ describe("the synthetic report counts sessions, not calls, and only control sess
 		return out;
 	}
 
+	test("a harness that changed version during the run shows one row per version; the pooled row and the stage span both", () => {
+		const all = rows();
+		const upgraded = all.map((row, i) =>
+			i >= 10 && i < 20
+				? { ...row, record: { ...row.record, version: "2.1.333" } }
+				: row,
+		);
+		const report = syntheticReport(upgraded, 0);
+		const lines = report.split("\n");
+		expect<boolean>(
+			lines.includes(
+				"claude control failing-test, version 2.1.332: 10 sessions, 10 transcripts read",
+			),
+		).toBe(true);
+		expect<boolean>(
+			lines.includes(
+				"claude control failing-test, version 2.1.333: 10 sessions, 10 transcripts read",
+			),
+		).toBe(true);
+		expect<boolean>(
+			lines.includes(
+				"both harnesses, control (headline only, never used for a decision): 20 sessions, 20 transcripts read",
+			),
+		).toBe(true);
+		expect<boolean>(
+			report.includes(
+				"false-alarm stage claude: 2 of 20 controls had a lookup; stage expand\n",
+			),
+		).toBe(true);
+	});
+
 	test("two control sessions holding five lookups are 2 of 20 alarms, stage expand", () => {
 		const report = syntheticReport(rows(), 0);
 		expect<boolean>(
@@ -1226,7 +1257,9 @@ describe("the synthetic report counts sessions, not calls, and only control sess
 
 	test("the control group line counts sessions with a lookup and the calls apart", () => {
 		const report = syntheticReport(rows(), 0);
-		const start = report.indexOf("claude control failing-test:");
+		const start = report.indexOf(
+			"claude control failing-test, version 2.1.332:",
+		);
 		const block = report.slice(start, report.indexOf("\n\n", start));
 		expect<boolean>(
 			block.includes("sessions with a lookup: 2 of 20 (10.0%"),
@@ -1236,7 +1269,7 @@ describe("the synthetic report counts sessions, not calls, and only control sess
 
 	test("the defect group line counts its own sessions", () => {
 		const report = syntheticReport(rows(), 0);
-		const start = report.indexOf("claude defect truncated:");
+		const start = report.indexOf("claude defect truncated, version 2.1.332:");
 		const block = report.slice(start, report.indexOf("\n\n", start));
 		expect<boolean>(
 			block.includes("sessions with a lookup: 3 of 4 (75.0%"),

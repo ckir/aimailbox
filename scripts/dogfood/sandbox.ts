@@ -300,8 +300,11 @@ export function bwrapArgs(options: SandboxOptions): string[] {
 /**
  * Facts F17: `--share-net` shares the HOST network namespace, where the owner's abstract unix
  * sockets live (the X server answered a connection from a sandbox). Every sandbox runs inside
- * pasta's private network namespace with outbound access only; bwrap's `--share-net` then shares
- * that private namespace. `--` ends pasta's options. pasta prints a harmless "Couldn't get any
+ * pasta's private network namespace; bwrap's `--share-net` then shares that private namespace.
+ * Outbound connections are not restricted, and this is not "outbound only": a host service that
+ * listens on ALL interfaces can still be reached through a host address pasta does not copy into
+ * the namespace (measured: a 0.0.0.0 listener was reachable via the docker0 bridge address while
+ * 127.0.0.1 and the eth0 address were refused). `--` ends pasta's options. pasta prints a harmless "Couldn't get any
  * nameserver address" warning on its standard error with these options (measured); the runner
  * never reads that stream and does not treat it as a failure.
  */

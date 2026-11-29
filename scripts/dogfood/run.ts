@@ -10,11 +10,14 @@
 // - A session already in the results file is not run again (a killed run resumes).
 // - Two failed sessions in a row (exit, timeout or a harness JSON error, with or without output)
 //   stop the whole run, never retried in it; a failed session goes to the failures file only.
+// - Before the first paid call the preflight checks the installation (the rule files on the host,
+//   `aimailbox status` inside each sandbox); a failure stops the run and is not a failed session.
 
 import {
 	accessSync,
 	closeSync,
 	constants,
+	fstatSync,
 	lstatSync,
 	openSync,
 	readdirSync,
@@ -24,6 +27,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { isOwnAgyRule, isOwnClaudeRule } from "../../src/client/rule-files.ts";
 import { type Case, cases } from "./prompts.ts";
 import {
 	agyCommand,
@@ -378,8 +382,51 @@ function harnessCalls(sessions: readonly PlannedSession[]): number {
 	return sessions.reduce((sum, s) => sum + s.turns.length, 0);
 }
 
-/** The plan as text: counts, versions, sandbox, grant, paths and the stage rule; no environment values. */
-export function printPlan(plan: Plan): string {
+/**
+ * The overlay sources a harness's sandbox reads (facts F9, the fenced block), and the names in each
+ * that the sandbox replaces with a scratch directory of the run (see sandboxOps in sandbox.ts).
+ */
+function overlayListings(
+	home: string,
+	harness: Harness,
+): { dir: string; masked: readonly string[] }[] {
+	if (harness === "claude") {
+		return [{ dir: join(home, ".claude"), masked: ["projects"] }];
+	}
+	return [
+		{ dir: join(home, ".gemini"), masked: [] },
+		{
+			dir: join(home, ".gemini", "antigravity-cli"),
+			masked: ["brain", "conversations"],
+		},
+	];
+}
+
+const PLAIN_NAME = /^[A-Za-z0-9._+@=~-]+$/;
+const BACKSLASH = String.fromCharCode(92);
+
+/** A directory entry's name for the plan: plain as it is, anything else quoted with every unusual character escaped. */
+function shownName(name: string): string {
+	if (PLAIN_NAME.test(name)) return name;
+	let out = "";
+	for (const ch of name) {
+		const code = ch.codePointAt(0) ?? 0;
+		const printable =
+			code >= 0x20 && code <= 0x7e && ch !== '"' && ch !== BACKSLASH;
+		out += printable ? ch : `${BACKSLASH}u{${code.toString(16)}}`;
+	}
+	return `"${out}"`;
+}
+
+/** The rule file the host checks for a harness (the sandbox clears the environment: never CLAUDE_CONFIG_DIR). */
+function ruleFilePath(home: string, harness: Harness): string {
+	return harness === "claude"
+		? join(home, ".claude", "rules", "aimailbox.md")
+		: join(home, ".gemini", "config", "rules", "aimailbox.md");
+}
+
+/** The plan as text: counts, versions, sandbox, grant, paths and the stage rule; no environment values or file contents. */
+export function printPlan(plan: Plan, deps: Pick<RunDeps, "listDir">): string {
 	const paths = scratchPaths(plan.scratchRoot);
 	const out: string[] = [
 		`dogfood synthetic suite, stage ${plan.stage} (design 7)`,
@@ -404,10 +451,18 @@ export function printPlan(plan: Plan): string {
 	}
 	const agy = plan.harnesses.includes("agy");
 	out.push(
-		`  total: ${plan.sessions.length} sessions, ${harnessCalls(plan.sessions)} harness calls (a late session resumes itself once per turn)${agy ? ", plus 1 agy login check before the agy sessions (a paid session)" : ""}`,
+		`  total: ${plan.sessions.length} sessions, ${harnessCalls(plan.sessions)} harness calls (a late session resumes itself once per turn)${agy ? ", plus 1 agy login check before the agy sessions (a paid session)" : ""}, plus 1 aimailbox status call per harness (the preflight, no model call)`,
 	);
 	out.push(
 		`versions: measured before the sessions, inside the sandbox, with ${plan.harnesses.map((h) => `${h} --version`).join(" and ")}; recorded as ${UNMEASURED_VERSION} (with a warning) if that call fails`,
+	);
+	const ruleChecks = plan.harnesses.map((harness) =>
+		harness === "claude"
+			? `${ruleFilePath(plan.home, harness)} (never CLAUDE_CONFIG_DIR: the sandbox reads ${join(plan.home, ".claude")})`
+			: ruleFilePath(plan.home, harness),
+	);
+	out.push(
+		`preflight: after the version calls and before any paid call, the host checks that ${ruleChecks.join(" and ")} ${ruleChecks.length === 1 ? "is the file" : "are the files"} setup writes, for each harness run, and aimailbox status must exit 0 inside each harness's sandbox (no model call); a failure stops the run before the first session, is not retried and is not counted as a failed session`,
 	);
 	out.push(
 		`bounds: wall-clock timeout ${plan.timeoutMs / 1000} s per harness call, on expiry the whole process group (pasta, bwrap and everything inside) is killed; standard input closed`,
@@ -419,7 +474,7 @@ export function printPlan(plan: Plan): string {
 		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (never touching /run/user, /run/dbus or /var/run; all but the root-owned system binds such as /etc/resolv.conf, which is a link here, must also be no link and resolve to themselves); --unshare-all --share-net inside pasta; never the home itself`,
 	);
 	out.push(
-		`network: a private network namespace through pasta (${PASTA_ARGS.slice(0, -1).join(" ")}): outbound connections and DNS only, no port forwarding either way, no host loopback, no host abstract sockets such as the X server (facts F17 and its addendum); each sandbox runs in its own process group, killed as a group on a timeout or on SIGINT, SIGTERM, SIGHUP or SIGQUIT of the runner`,
+		`network: a private network namespace through pasta (${PASTA_ARGS.slice(0, -1).join(" ")}): no port forwarding either way, no host loopback, no host abstract sockets such as the X server (facts F17 and its addendum); outbound connections are not restricted, and services on the host that listen on all interfaces can still be reachable through a host address that is not copied into the sandbox, for example a container bridge address; each sandbox runs in its own process group, killed as a group on a timeout or on SIGINT, SIGTERM, SIGHUP or SIGQUIT of the runner`,
 	);
 	for (const harness of plan.harnesses) {
 		if (harness === "claude") {
@@ -439,6 +494,25 @@ export function printPlan(plan: Plan): string {
 			);
 		}
 	}
+	// Final fix wave B1: the overlays expose every entry of these directories that is not masked,
+	// so the owner sees the names (never a content) before --yes.
+	for (const harness of plan.harnesses) {
+		for (const { dir, masked } of overlayListings(plan.home, harness)) {
+			const names = [...deps.listDir(dir)]
+				.sort()
+				.map((name) =>
+					masked.includes(name)
+						? `${shownName(name)} (masked)`
+						: shownName(name),
+				);
+			out.push(
+				`${harness} sandbox sees in ${dir} (names only): ${names.length > 0 ? names.join(", ") : "nothing listed (empty, missing or not readable)"}`,
+			);
+		}
+	}
+	out.push(
+		"warning: every name above that is not masked is readable by the agent in the sandbox (and by the owner's hooks that run there), including other tools' data and credentials; masked means replaced by a scratch directory of this run. Read this listing before --yes",
+	);
 	if (plan.missingTools.length > 0) {
 		out.push(
 			`refused: not found on the host: ${plan.missingTools.join(", ")} (install it; nothing is started without it)`,
@@ -477,11 +551,16 @@ export type RunDeps = {
 	now(): number;
 	append(file: string, line: string): void;
 	readLines(file: string): string[];
+	/** A host file's text for the preflight's rule-file check; undefined when missing, a link or unreadable. */
+	readFile(path: string): string | undefined;
+	/** The NAMES in a host directory for the plan's overlay listing, never contents; [] when it cannot be listed. */
+	listDir(path: string): string[];
 };
 
 /**
- * The host file system under the scratch root, kept apart from `RunDeps` (which stays at its four
- * pinned members) and faked in tests. Nothing here follows a link (fix round 1, IMPORTANT 1 (c)).
+ * The host file system under the scratch root, kept apart from `RunDeps` (which reads only the
+ * results and failures files, the rule files and the overlay names) and faked in tests. Nothing
+ * here follows a link (fix round 1, IMPORTANT 1 (c)).
  */
 export type ScratchSeam = PathProbe & {
 	/** Creates the directory (parent must exist) when absent; refuses a link or a non-directory. */
@@ -510,8 +589,11 @@ export type RunReport = {
 	/** Failed or timed-out sessions, written to the failures file only (ruling R11). */
 	failed: number;
 	skipped: number;
-	/** `refused`: the scratch layout failed a host check, so nothing was started. */
-	stop: "none" | "failures" | "login" | "refused";
+	/**
+	 * `refused`: the scratch layout failed a host check, so nothing was started. `preflight`: the
+	 * installation check before the first paid call failed (final fix wave B3).
+	 */
+	stop: "none" | "failures" | "login" | "refused" | "preflight";
 	lines: string[];
 };
 
@@ -953,6 +1035,76 @@ function startProblem(
 	);
 }
 
+/** The preflight's command inside a sandbox: the launcher on the sandbox PATH, no model call. */
+export const PREFLIGHT_COMMAND = ["aimailbox", "status"] as const;
+
+const PREFLIGHT_NOTE =
+	"This is a failed preflight, not a failed session: nothing was written to the results or failures file, it is not retried, and it does not count toward the stop rule.";
+
+/** Why the rule file the sandbox of `harness` will read is not the one setup writes, or undefined. */
+function ruleFileProblem(
+	plan: Plan,
+	harness: Harness,
+	deps: RunDeps,
+): string | undefined {
+	const path = ruleFilePath(plan.home, harness);
+	const name = harness === "claude" ? "Claude Code" : "Antigravity";
+	const where =
+		harness === "claude"
+			? ` (the sandbox reads ${join(plan.home, ".claude")}, never CLAUDE_CONFIG_DIR)`
+			: "";
+	const text = deps.readFile(path);
+	if (text === undefined) {
+		return `the ${name} rule file ${path} is missing or not readable; run aimailbox setup in a terminal, then run again${where}`;
+	}
+	const ours = harness === "claude" ? isOwnClaudeRule : isOwnAgyRule;
+	if (!ours(text)) {
+		return `the ${name} rule file ${path} is not the one setup writes (setup refuses another file there: move or remove it, then run aimailbox setup in a terminal), then run again${where}`;
+	}
+	return undefined;
+}
+
+/**
+ * The preflight (final fix wave B3): for each harness with sessions to run, the host checks the
+ * rule file its sandbox will read, then `aimailbox status` must exit 0 inside its sandbox, built
+ * by the same `sandboxFor` (no model call). Returns the first failure, or undefined.
+ */
+async function preflightProblem(
+	plan: Plan,
+	harnesses: readonly Harness[],
+	deps: RunDeps,
+	scratch: ScratchSeam,
+	env: Record<string, string>,
+	report: RunReport,
+): Promise<string | undefined> {
+	for (const harness of harnesses) {
+		const problem = ruleFileProblem(plan, harness, deps);
+		if (problem !== undefined) return problem;
+	}
+	for (const harness of harnesses) {
+		const start = prepareStart(
+			plan,
+			harness,
+			`preflight-${harness}-${deps.now()}`,
+			{},
+			scratch,
+		);
+		if ("problem" in start) {
+			return `the ${harness} sandbox for aimailbox status could not be started: ${start.problem}`;
+		}
+		const result = await deps.spawn(
+			sandboxFor(plan, harness, start.workDir, PREFLIGHT_COMMAND),
+			{ cwd: start.workDir, env: { ...env }, timeoutMs: plan.versionTimeoutMs },
+		);
+		report.spawned++;
+		if (result.exit !== 0 || result.timedOut) {
+			const how = result.timedOut ? "timed out" : `exit ${String(result.exit)}`;
+			return `aimailbox status did not exit 0 inside the ${harness} sandbox (${how}); run aimailbox setup in a terminal from this checkout (${plan.checkout}), or run the runner from the checkout setup was run from: the launcher runs the checkout setup was run from, and the sandbox holds only src and tsconfig.json of this one`;
+		}
+	}
+	return undefined;
+}
+
 /**
  * Prepares one bwrap start: fresh shims, a NEW work directory under <scratch>/work holding
  * `files`, then the host check of every mount source. Returns the work directory or the refusal.
@@ -1076,7 +1228,24 @@ export async function runAll(
 		}
 	}
 
-	for (const session of pending) {
+	// Final fix wave B3: the installation is checked before any paid call; a failure is not a session.
+	const preflight = await preflightProblem(
+		plan,
+		plan.harnesses.filter((harness) => pendingHarnesses.has(harness)),
+		deps,
+		scratch,
+		env,
+		report,
+	);
+	if (preflight !== undefined) {
+		report.stop = "preflight";
+		report.lines.push(
+			`stopped before any session: preflight failed: ${preflight}`,
+			PREFLIGHT_NOTE,
+		);
+	}
+
+	for (const session of preflight === undefined ? pending : []) {
 		if (session.harness === "agy" && !loginChecked) {
 			loginChecked = true;
 			const start = prepareStart(
@@ -1243,7 +1412,7 @@ export async function main(
 	const plan = planRuns(args, { ...context, missingTools });
 	if (missingTools.length > 0) {
 		// Fix round 2: the runner refuses to start (the plan and the run, the login step too).
-		return { exit: 1, stdout: printPlan(plan) };
+		return { exit: 1, stdout: printPlan(plan, context.deps) };
 	}
 
 	if (args.login === "agy") {
@@ -1279,7 +1448,7 @@ export async function main(
 		};
 	}
 
-	const text = printPlan(plan);
+	const text = printPlan(plan, context.deps);
 	if (!args.yes) {
 		return {
 			exit: 0,
@@ -1487,11 +1656,44 @@ export function findHostTool(name: string): string | undefined {
 	return undefined;
 }
 
+/** The most of a rule file the preflight reads (setup's own cap, install-files.ts). */
+const RULE_READ_CAP = 65536;
+
+/** A host file's text, never through a link (O_NOFOLLOW); undefined when missing, not a regular file, too long or unreadable. */
+export function realReadFile(path: string): string | undefined {
+	let fd: number;
+	try {
+		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+	} catch {
+		return undefined;
+	}
+	try {
+		const info = fstatSync(fd);
+		if (!info.isFile() || info.size > RULE_READ_CAP) return undefined;
+		return readFileSync(fd, "utf8");
+	} catch {
+		return undefined;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** The names in a host directory (readdirSync names, never contents); [] when it cannot be listed. */
+export function realListDir(path: string): string[] {
+	try {
+		return readdirSync(path);
+	} catch {
+		return [];
+	}
+}
+
 function realDeps(processes: ProcessSeam): RunDeps {
 	return {
 		spawn: (command, options) => spawnInGroup(processes, command, options),
 		now: () => Date.now(),
 		...realFileDeps(),
+		readFile: realReadFile,
+		listDir: realListDir,
 	};
 }
 

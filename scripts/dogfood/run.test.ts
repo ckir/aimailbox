@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { agyRuleText, claudeRuleText } from "../../src/client/rule-files.ts";
 import { cases } from "./prompts.ts";
 import {
 	ENV_ALLOWLIST,
@@ -39,7 +40,9 @@ import {
 	type RunDeps,
 	type RunOptions,
 	realFileDeps,
+	realListDir,
 	realProcesses,
+	realReadFile,
 	realScratch,
 	runAll,
 	spawnInGroup,
@@ -101,9 +104,24 @@ function isVersion(command: string[]): boolean {
 	return command.at(-1) === "--version";
 }
 
+/** The preflight's `aimailbox status` inside a sandbox (B3): no model call, not a session. */
+function isStatus(command: string[]): boolean {
+	return command.at(-2) === "aimailbox" && command.at(-1) === "status";
+}
+
+/** No overlay entries: printPlan's listing says nothing is listed. */
+const NO_LISTING = { listDir: (_path: string): string[] => [] };
+
 let conversations = 0;
 
 function ok(call: Call): Reply {
+	if (isStatus(call.command)) {
+		return {
+			exit: 0,
+			stdout: "aimailbox status (local only; not connected)\n",
+			timedOut: false,
+		};
+	}
 	if (isVersion(call.command)) {
 		return {
 			exit: 0,
@@ -187,6 +205,10 @@ type Host = {
 	listings: Map<string, string[]>;
 	/** Host tools findTool reports missing. */
 	missing: string[];
+	/** readFile results that differ from the default (own rule files everywhere, nothing else). */
+	ruleFiles: Map<string, string | undefined>;
+	/** listDir results; an unlisted path lists nothing. */
+	overlays: Map<string, string[]>;
 	root: string;
 };
 
@@ -198,8 +220,18 @@ function host(root: string = ROOT): Host {
 		written: new Map(),
 		listings: new Map(),
 		missing: [],
+		ruleFiles: new Map(),
+		overlays: new Map(),
 		root,
 	};
+}
+
+/** The fake host's readFile: the rule files setup writes, unless a test planted something else. */
+function hostReadFile(h: Host, path: string): string | undefined {
+	if (h.ruleFiles.has(path)) return h.ruleFiles.get(path);
+	if (path.endsWith("/.claude/rules/aimailbox.md")) return claudeRuleText();
+	if (path.endsWith("/.gemini/config/rules/aimailbox.md")) return agyRuleText();
+	return undefined;
 }
 
 const FILE_PATHS = [
@@ -241,7 +273,8 @@ function hostParentIsDir(h: Host, path: string): void {
 
 /**
  * `reply` gets the call and `n`: the number of session calls so far, this one included; the
- * version calls and the login check are not session calls and get n = 0.
+ * version calls, the preflight status calls and the login check are not session calls and get
+ * n = 0.
  */
 function world(
 	reply: (call: Call, n: number) => Reply | "kill" = ok,
@@ -262,7 +295,8 @@ function world(
 				env: { ...options.env },
 			};
 			calls.push(call);
-			const session = !isVersion(command) && !isProbe(command);
+			const session =
+				!isVersion(command) && !isProbe(command) && !isStatus(command);
 			if (session) sessionCalls++;
 			const answer = reply(call, session ? sessionCalls : 0);
 			if (answer === "kill") throw new Error("the run was killed");
@@ -278,6 +312,8 @@ function world(
 		readLines(file) {
 			return [...(files.get(file) ?? [])];
 		},
+		readFile: (path) => hostReadFile(h, path),
+		listDir: (path) => [...(h.overlays.get(path) ?? [])],
 	};
 	const options: RunOptions = {
 		uuid() {
@@ -397,6 +433,7 @@ function firstTurns(calls: Call[]): Call[] {
 		(c) =>
 			!isProbe(c.command) &&
 			!isVersion(c.command) &&
+			!isStatus(c.command) &&
 			!c.command.includes("--resume") &&
 			!c.command.includes("--conversation"),
 	);
@@ -563,7 +600,7 @@ describe("planRuns", () => {
 
 describe("printPlan", () => {
 	test("sessions per harness, versions, sandbox, grant, scratch root and results file", () => {
-		const text = printPlan(plan());
+		const text = printPlan(plan(), NO_LISTING);
 		for (const part of [
 			"claude: 70 sessions",
 			"agy: 70 sessions",
@@ -589,7 +626,7 @@ describe("printPlan", () => {
 	});
 
 	test("the plan prints --print-timeout with its unit, never a bare number", () => {
-		const text = printPlan(plan());
+		const text = printPlan(plan(), NO_LISTING);
 		const values = [...text.matchAll(/--print-timeout ([^\s);,]+)/g)].map(
 			(m) => m[1],
 		);
@@ -600,7 +637,7 @@ describe("printPlan", () => {
 	});
 
 	test("the thresholds' stage rule, per harness", () => {
-		const text = printPlan(plan());
+		const text = printPlan(plan(), NO_LISTING);
 		expect<string>(text).toContain(
 			"20 controls: 0 to 1 pass, 2 to 3 expand, 4 to 20 revise",
 		);
@@ -610,7 +647,7 @@ describe("printPlan", () => {
 	});
 
 	test("the second stage names its harness and its 20 sessions", () => {
-		const text = printPlan(plan("--expand", "claude"));
+		const text = printPlan(plan("--expand", "claude"), NO_LISTING);
 		expect<string>(text).toContain("stage 2");
 		expect<string>(text).toContain("claude: 20 sessions");
 		expect<string>(text).not.toContain("agy: ");
@@ -618,7 +655,7 @@ describe("printPlan", () => {
 
 	test("no environment value, no caller secret and no keyring password", () => {
 		const p = plan();
-		const text = printPlan(p);
+		const text = printPlan(p, NO_LISTING);
 		expect<string>(text).not.toContain(SECRET);
 		expect<string>(text).not.toContain(KEYRING_PASSWORD);
 		for (const name of ENV_ALLOWLIST) expect<string>(text).toContain(name);
@@ -635,7 +672,7 @@ describe("main without --yes", () => {
 		expect<number>(w.scratch.length).toBe(0);
 		expect<number>(w.files.size).toBe(0);
 		expect<number>(out.exit).toBe(0);
-		expect<string>(out.stdout).toContain(printPlan(plan()));
+		expect<string>(out.stdout).toContain(printPlan(plan(), NO_LISTING));
 		expect<string>(out.stdout).toContain("--yes");
 	});
 
@@ -675,7 +712,8 @@ describe("main with --yes", () => {
 		const probes = w.calls.filter((c) => isProbe(c.command));
 		expect<number>(probes.length).toBe(1);
 		expect<number>(w.calls.filter((c) => isVersion(c.command)).length).toBe(2);
-		expect<number>(w.calls.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1 + 2);
+		expect<number>(w.calls.filter((c) => isStatus(c.command)).length).toBe(2);
+		expect<number>(w.calls.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1 + 2 + 2);
 	});
 
 	test("every bwrap command line starts with --die-with-parent (facts F13)", async () => {
@@ -687,7 +725,7 @@ describe("main with --yes", () => {
 			login.context,
 		);
 		const all = [...w.calls, ...login.interactive];
-		expect<number>(all.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1 + 2 + 1);
+		expect<number>(all.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1 + 2 + 2 + 1);
 		for (const call of all) {
 			expect<unknown>(call.command.slice(0, SANDBOX_HEAD.length)).toEqual(
 				SANDBOX_HEAD,
@@ -840,7 +878,9 @@ describe("runAll, the commands", () => {
 			"--allowedTools",
 			"Bash(aimailbox:*)",
 		]);
-		for (const call of w.calls.filter((c) => !isVersion(c.command))) {
+		for (const call of w.calls.filter(
+			(c) => !isVersion(c.command) && !isStatus(c.command),
+		)) {
 			expect<boolean>(call.timeoutMs === p.timeoutMs).toBe(true);
 			expect<boolean>(call.command.includes("--max-turns")).toBe(true);
 		}
@@ -976,8 +1016,9 @@ describe("runAll, the commands", () => {
 		const p = plan("--harness", "agy");
 		await runAll(p, w.deps, w.options);
 		expect<boolean>(isVersion(w.calls[0]?.command ?? [])).toBe(true);
-		expect<boolean>(isProbe(w.calls[1]?.command ?? [])).toBe(true);
-		const session = w.calls[2]?.command ?? [];
+		expect<boolean>(isStatus(w.calls[1]?.command ?? [])).toBe(true);
+		expect<boolean>(isProbe(w.calls[2]?.command ?? [])).toBe(true);
+		const session = w.calls[3]?.command ?? [];
 		const at = session.indexOf("dbus-run-session");
 		expect<boolean>(at > 0).toBe(true);
 		expect<unknown>(session.slice(at + 5)).toEqual([
@@ -1023,7 +1064,8 @@ describe("runAll, the commands", () => {
 		const w = world();
 		await runAll(plan("--harness", "agy"), w.deps, w.options);
 		const sessions = w.calls.filter(
-			(c) => !isVersion(c.command) && !isProbe(c.command),
+			(c) =>
+				!isVersion(c.command) && !isProbe(c.command) && !isStatus(c.command),
 		);
 		expect<number>(sessions.length).toBe(60 + 10 * LATE_TURNS);
 		for (const call of sessions) {
@@ -1041,8 +1083,8 @@ describe("runAll, the commands", () => {
 			expect<boolean>(call.cwd.startsWith(`${ROOT}/work/`)).toBe(true);
 		}
 		const shims = w.scratch.filter((s) => s === `shims ${ROOT}/bin`);
-		// before every bwrap start: 70 sessions and the version call
-		expect<number>(shims.length).toBe(70 + 1);
+		// before every bwrap start: 70 sessions, the version call and the preflight status call
+		expect<number>(shims.length).toBe(70 + 1 + 1);
 		const gridCase = cases().find(
 			(c) => c.shim === SHIM_NAMES.truncating && c.arm === "defect",
 		);
@@ -1121,7 +1163,7 @@ describe("runAll, resuming", () => {
 		const firstCall = firstTurns(again.calls)[0]?.command ?? [];
 		expect<boolean>(firstCall.includes(late.history[0] ?? "?")).toBe(true);
 		expect<boolean>(firstCall.includes("--session-id")).toBe(true);
-		expect<number>(again.calls.length).toBe(1 + 57 + 10 * LATE_TURNS);
+		expect<number>(again.calls.length).toBe(1 + 1 + 57 + 10 * LATE_TURNS);
 		expect<number>(records(again).length).toBe(70);
 	});
 
@@ -1160,8 +1202,9 @@ describe("runAll, the stop rule", () => {
 	test("two failed sessions in a row stop the whole run, never retried", async () => {
 		const w = world((call, n) => (n === 4 || n === 5 ? FAIL : ok(call)));
 		const report = await runAll(plan(), w.deps, w.options);
-		// two version calls, then sessions: three good, the late one fails, the next fails
-		expect<number>(w.calls.length).toBe(2 + 5);
+		// two version calls, two preflight status calls, then sessions: three good, the late one
+		// fails, the next fails
+		expect<number>(w.calls.length).toBe(2 + 2 + 5);
 		expect<string>(report.stop).toBe("failures");
 		expect<string>(report.lines.join("\n")).toContain(
 			"suspected quota or login stop",
@@ -1241,7 +1284,7 @@ describe("runAll, the stop rule", () => {
 		const timeout: Reply = { exit: null, stdout: "", timedOut: true };
 		const w = world((call, n) => (n === 1 || n === 2 ? timeout : ok(call)));
 		const report = await runAll(plan(), w.deps, w.options);
-		expect<number>(w.calls.length).toBe(2 + 2);
+		expect<number>(w.calls.length).toBe(2 + 2 + 2);
 		expect<string>(report.stop).toBe("failures");
 		expect<number>(records(w).length).toBe(0);
 		expect<unknown>(failures(w).map((r) => r.timedOut)).toEqual([true, true]);
@@ -1262,7 +1305,7 @@ describe("runAll, the stop rule", () => {
 		);
 		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
 		expect<string>(report.stop).toBe("failures");
-		expect<number>(w.calls.length).toBe(1 + 2);
+		expect<number>(w.calls.length).toBe(1 + 1 + 2);
 		expect<number>(records(w).length).toBe(0);
 		expect<number>(failures(w).length).toBe(2);
 	});
@@ -1346,7 +1389,8 @@ describe("runAll, the stop rule", () => {
 		expect<string>(report.stop).toBe("failures");
 		expect<number>(records(two).length).toBe(0);
 		expect<number>(failures(two).length).toBe(2);
-		expect<number>(two.calls.length).toBe(2 + 2);
+		// the version call, the preflight status call, the login check, two sessions
+		expect<number>(two.calls.length).toBe(3 + 2);
 	});
 
 	test("agy: an empty conversation_id is a failure", async () => {
@@ -1409,17 +1453,17 @@ describe("runAll, the stop rule", () => {
 		);
 		const report = await runAll(plan("--harness", "agy"), w.deps, w.options);
 		expect<string>(report.stop).toBe("login");
-		expect<number>(w.calls.length).toBe(2);
+		expect<number>(w.calls.length).toBe(3);
 	});
 
 	test("main exits 3 on a stop", async () => {
-		const w = world(() => FAIL);
+		const w = world((call) => (isStatus(call.command) ? ok(call) : FAIL));
 		const out = await main(
 			["--scratch-root", ROOT, "--harness", "claude", "--yes"],
 			w.context,
 		);
 		expect<number>(out.exit).toBe(3);
-		expect<number>(w.calls.length).toBe(1 + 2);
+		expect<number>(w.calls.length).toBe(1 + 1 + 2);
 		expect<string>(out.stdout).toContain("warning: claude --version");
 	});
 });
@@ -1458,7 +1502,8 @@ describe("runAll, the sandbox layout (fix round 1, IMPORTANT 1 and 2)", () => {
 			}
 		}
 		const fresh = w.scratch.filter((s) => s.startsWith(`fresh ${ROOT}/work/`));
-		expect<number>(fresh.length).toBe(140 + 2 + 1);
+		// the sessions, the version calls, the preflight status calls, the login check
+		expect<number>(fresh.length).toBe(140 + 2 + 2 + 1);
 	});
 
 	for (const [harness, path] of [
@@ -1512,7 +1557,7 @@ describe("runAll, the sandbox layout (fix round 1, IMPORTANT 1 and 2)", () => {
 		["claude", `${CONTEXT.checkout}/src`],
 		["claude", `${CONTEXT.checkout}/tsconfig.json`],
 	] as const) {
-		test(`${harness}: a link at the mount source ${path} refuses every bwrap start; two refused sessions stop the run`, async () => {
+		test(`${harness}: a link at the mount source ${path} refuses every bwrap start; the preflight stops the run before any session`, async () => {
 			const h = host();
 			h.entries.set(path, LINK);
 			const w = world(ok, new Map(), h);
@@ -1522,6 +1567,29 @@ describe("runAll, the sandbox layout (fix round 1, IMPORTANT 1 and 2)", () => {
 				w.options,
 			);
 			expect<number>(w.calls.length).toBe(0);
+			expect<string>(report.stop).toBe("preflight");
+			expect<number>(failures(w).length).toBe(0);
+			expect<number>(records(w).length).toBe(0);
+			expect<string>(report.lines.join("\n")).toContain(path);
+		});
+
+		test(`${harness}: a link at the mount source ${path} that appears after the preflight refuses every session start; two refused sessions stop the run`, async () => {
+			const h = host();
+			const w = world(
+				(call) => {
+					if (isStatus(call.command)) h.entries.set(path, LINK);
+					return ok(call);
+				},
+				new Map(),
+				h,
+			);
+			const report = await runAll(
+				plan("--harness", harness),
+				w.deps,
+				w.options,
+			);
+			// the version call and the preflight status call only
+			expect<number>(w.calls.length).toBe(2);
 			expect<string>(report.stop).toBe("failures");
 			expect<number>(failures(w).length).toBe(2);
 			expect<number>(records(w).length).toBe(0);
@@ -1535,12 +1603,28 @@ describe("runAll, the sandbox layout (fix round 1, IMPORTANT 1 and 2)", () => {
 		"/etc/dbus-1",
 		`${CONTEXT.checkout}/src`,
 	]) {
-		test(`agy: a link at the mount source ${path} refuses the login check; nothing starts`, async () => {
+		test(`agy: a link at the mount source ${path} refuses the preflight; nothing starts`, async () => {
 			const h = host();
 			h.entries.set(path, LINK);
 			const w = world(ok, new Map(), h);
 			const report = await runAll(plan("--harness", "agy"), w.deps, w.options);
 			expect<number>(w.calls.length).toBe(0);
+			expect<string>(report.stop).toBe("preflight");
+			expect<string>(report.lines.join("\n")).toContain(path);
+		});
+
+		test(`agy: a link at the mount source ${path} that appears after the preflight refuses the login check; no session starts`, async () => {
+			const h = host();
+			const w = world(
+				(call) => {
+					if (isStatus(call.command)) h.entries.set(path, LINK);
+					return ok(call);
+				},
+				new Map(),
+				h,
+			);
+			const report = await runAll(plan("--harness", "agy"), w.deps, w.options);
+			expect<number>(w.calls.length).toBe(2);
 			expect<string>(report.stop).toBe("refused");
 			expect<string>(report.lines.join("\n")).toContain(path);
 		});
@@ -1567,7 +1651,7 @@ describe("runAll, the sandbox layout (fix round 1, IMPORTANT 1 and 2)", () => {
 			h,
 		);
 		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
-		expect<number>(w.calls.length).toBe(1 + 4);
+		expect<number>(w.calls.length).toBe(1 + 1 + 4);
 		expect<unknown>(failures(w).map((r) => r.caseId)).toEqual([
 			"quill-late",
 			"grid-table",
@@ -1581,6 +1665,24 @@ describe("runAll, the sandbox layout (fix round 1, IMPORTANT 1 and 2)", () => {
 		const w = world(ok, new Map(), h);
 		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
 		expect<number>(w.calls.length).toBe(0);
+		expect<string>(report.stop).toBe("preflight");
+		expect<string>(report.lines.join("\n")).toContain("/run/user");
+	});
+
+	test("a source that comes to resolve to the owner's runtime directory after the preflight refuses the sessions", async () => {
+		const h = host();
+		const w = world(
+			(call) => {
+				if (isStatus(call.command)) {
+					h.resolved.set(`${CONTEXT.home}/.bun`, "/run/user/1001");
+				}
+				return ok(call);
+			},
+			new Map(),
+			h,
+		);
+		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<number>(w.calls.length).toBe(2);
 		expect<string>(report.stop).toBe("failures");
 		expect<string>(report.lines.join("\n")).toContain("/run/user");
 	});
@@ -1830,20 +1932,20 @@ describe("the real file seams, in temporary directories only (fix round 1, IMPOR
 		});
 		expect<string>(report.stop).toBe("none");
 		expect<number>(report.recorded).toBe(70);
-		expect<number>(w.calls.length).toBe(1 + 60 + 10 * LATE_TURNS);
+		expect<number>(w.calls.length).toBe(1 + 1 + 60 + 10 * LATE_TURNS);
 		untouched(victim, outside);
 		expect<boolean>(
 			lstatSync(join(root, "bin", SHIM_NAMES.truncating)).isFile(),
 		).toBe(true);
-		expect<number>(readdirSync(join(root, "work")).length).toBe(71);
+		expect<number>(readdirSync(join(root, "work")).length).toBe(72);
 	});
 });
 
 describe("the host tools and the network isolation (fix round 2, facts F17)", () => {
-	test("the plan names the isolation: a private network namespace through pasta, outbound only", () => {
-		const text = printPlan(plan());
+	test("the plan names the isolation: a private network namespace through pasta, and what it still lets through", () => {
+		const text = printPlan(plan(), NO_LISTING);
 		expect<string>(text).toContain(
-			"network: a private network namespace through pasta (pasta --config-net -t none -u none -T none -U 53 --no-map-gw): outbound connections and DNS only, no port forwarding either way, no host loopback, no host abstract sockets such as the X server (facts F17 and its addendum)",
+			"network: a private network namespace through pasta (pasta --config-net -t none -u none -T none -U 53 --no-map-gw): no port forwarding either way, no host loopback, no host abstract sockets such as the X server (facts F17 and its addendum); outbound connections are not restricted, and services on the host that listen on all interfaces can still be reachable through a host address that is not copied into the sandbox, for example a container bridge address",
 		);
 		expect<string>(text).not.toContain("refused");
 	});
@@ -2287,17 +2389,336 @@ describe("the login step's own session (fix round 3, Minor)", () => {
 
 describe("the plan states the limits it cannot enforce (fix round 3, Minor)", () => {
 	test("the timeout kills the whole process group, the login step has no timeout, and a SIGKILL of the runner is a residual risk", () => {
-		const text = printPlan(plan());
+		const text = printPlan(plan(), NO_LISTING);
 		expect<string>(text).toContain(
 			"on expiry the whole process group (pasta, bwrap and everything inside) is killed",
 		);
 		expect<string>(text).not.toContain("the outer bwrap is killed");
-		const login = printPlan(plan("--harness", "agy"));
+		const login = printPlan(plan("--harness", "agy"), NO_LISTING);
 		expect<string>(login).toContain(
 			"the login step has no timeout while the owner is at the terminal",
 		);
 		expect<string>(text).toContain(
 			"a SIGKILL of the runner itself cannot be handled: the sandbox then runs until the harness ends (Claude by --max-turns, agy by --print-timeout 540s); no mechanism found (facts F17 addendum)",
+		);
+	});
+});
+
+describe("the plan lists what each overlay exposes, by name only (final fix wave B1)", () => {
+	const HOME = CONTEXT.home;
+
+	test("per harness the top-level names of each overlay source, sorted, the masked ones marked, then the warning", () => {
+		const h = host();
+		h.overlays.set(`${HOME}/.claude`, [
+			"settings.json",
+			"projects",
+			"history.jsonl",
+			"todos",
+		]);
+		h.overlays.set(`${HOME}/.gemini`, [
+			"config",
+			"antigravity-cli",
+			"oauth_creds.json",
+		]);
+		h.overlays.set(`${HOME}/.gemini/antigravity-cli`, [
+			"conversations",
+			"brain",
+			"settings.json",
+		]);
+		const w = world(ok, new Map(), h);
+		const text = printPlan(plan(), w.deps);
+		const lines = text.split("\n");
+		const at = lines.indexOf(
+			`claude sandbox sees in ${HOME}/.claude (names only): history.jsonl, projects (masked), settings.json, todos`,
+		);
+		expect<number>(at >= 0 ? 1 : 0).toBe(1);
+		expect<string[]>(lines.slice(at, at + 4)).toEqual([
+			`claude sandbox sees in ${HOME}/.claude (names only): history.jsonl, projects (masked), settings.json, todos`,
+			`agy sandbox sees in ${HOME}/.gemini (names only): antigravity-cli, config, oauth_creds.json`,
+			`agy sandbox sees in ${HOME}/.gemini/antigravity-cli (names only): brain (masked), conversations (masked), settings.json`,
+			"warning: every name above that is not masked is readable by the agent in the sandbox (and by the owner's hooks that run there), including other tools' data and credentials; masked means replaced by a scratch directory of this run. Read this listing before --yes",
+		]);
+	});
+
+	test("a directory that lists nothing says so", () => {
+		const text = printPlan(plan("--harness", "claude"), NO_LISTING);
+		expect<string>(text).toContain(
+			`claude sandbox sees in ${HOME}/.claude (names only): nothing listed (empty, missing or not readable)`,
+		);
+		expect<string>(text).not.toContain("agy sandbox sees");
+	});
+
+	test("with the real listDir the plan holds the names and never a file's content, a nested name or a raw control character", () => {
+		const base = mkdtempSync(join(tmpdir(), "dogfood-listing-"));
+		try {
+			const home = realpathSync(base);
+			const words = "plain words planted only inside the history file";
+			mkdirSync(join(home, ".claude", "projects", "-work"), {
+				recursive: true,
+			});
+			writeFileSync(join(home, ".claude", "history.jsonl"), `${words}\n`);
+			writeFileSync(
+				join(home, ".claude", "projects", "-work", "nested-session.jsonl"),
+				`${words}\n`,
+			);
+			const lineFeed = String.fromCharCode(10);
+			writeFileSync(join(home, ".claude", `evil${lineFeed}name`), words);
+			mkdirSync(join(home, ".gemini", "antigravity-cli", "brain"), {
+				recursive: true,
+			});
+			writeFileSync(join(home, ".gemini", "antigravity-cli", "token"), words);
+			const p = planRuns(args(), { home, checkout: "/srv/checkout" });
+			const text = printPlan(p, { listDir: realListDir });
+			expect<string>(text).toContain("history.jsonl");
+			expect<string>(text).toContain("projects (masked)");
+			expect<string>(text).toContain("brain (masked)");
+			expect<string>(text).toContain("token");
+			expect<boolean>(text.includes(words)).toBe(false);
+			expect<boolean>(text.includes("nested-session")).toBe(false);
+			expect<boolean>(text.includes(`evil${lineFeed}name`)).toBe(false);
+			const backslash = String.fromCharCode(92);
+			expect<string>(text).toContain(`"evil${backslash}u{a}name"`);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+
+	test("realListDir and realReadFile on a temporary directory: names only, no link followed, nothing for a missing path", () => {
+		const base = mkdtempSync(join(tmpdir(), "dogfood-readers-"));
+		try {
+			writeFileSync(join(base, "rule.md"), "the rule\n");
+			symlinkSync(join(base, "rule.md"), join(base, "linked.md"));
+			mkdirSync(join(base, "sub"));
+			expect<string[]>(realListDir(base).sort()).toEqual([
+				"linked.md",
+				"rule.md",
+				"sub",
+			]);
+			expect<string[]>(realListDir(join(base, "absent"))).toEqual([]);
+			expect<string | undefined>(realReadFile(join(base, "rule.md"))).toBe(
+				"the rule\n",
+			);
+			expect<string | undefined>(realReadFile(join(base, "linked.md"))).toBe(
+				undefined,
+			);
+			expect<string | undefined>(realReadFile(join(base, "absent"))).toBe(
+				undefined,
+			);
+			expect<string | undefined>(realReadFile(join(base, "sub"))).toBe(
+				undefined,
+			);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("the preflight before any paid session (final fix wave B3)", () => {
+	const HOME = CONTEXT.home;
+	const CLAUDE_RULE = `${HOME}/.claude/rules/aimailbox.md`;
+	const AGY_RULE = `${HOME}/.gemini/config/rules/aimailbox.md`;
+
+	/** The calls that are sessions or the paid login check. */
+	const paid = (calls: Call[]): Call[] =>
+		calls.filter((c) => !isVersion(c.command) && !isStatus(c.command));
+
+	test("after the version calls, one aimailbox status per harness inside its own sandbox, then the run goes on", async () => {
+		const w = world();
+		const report = await runAll(plan(), w.deps, w.options);
+		expect<string>(report.stop).toBe("none");
+		expect<boolean>(isVersion(w.calls[0]?.command ?? [])).toBe(true);
+		expect<boolean>(isVersion(w.calls[1]?.command ?? [])).toBe(true);
+		const claude = w.calls[2]?.command ?? [];
+		const agy = w.calls[3]?.command ?? [];
+		for (const command of [claude, agy]) {
+			expect<boolean>(isStatus(command)).toBe(true);
+			expect<unknown>(command.slice(0, SANDBOX_HEAD.length)).toEqual(
+				SANDBOX_HEAD,
+			);
+			expect<unknown>(command.slice(-3)).toEqual(["--", "aimailbox", "status"]);
+			expect<boolean>(command.includes(LOGIN_PROMPT)).toBe(false);
+		}
+		expect<boolean>(claude.includes(`${HOME}/.claude`)).toBe(true);
+		expect<boolean>(claude.includes(`${HOME}/.gemini`)).toBe(false);
+		expect<boolean>(agy.includes(`${HOME}/.gemini`)).toBe(true);
+		expect<boolean>(agy.includes("/etc/dbus-1")).toBe(true);
+		expect<number>(w.calls[2]?.timeoutMs ?? 0).toBe(plan().versionTimeoutMs);
+		expect<boolean>(isProbe(w.calls[4]?.command ?? [])).toBe(false);
+		expect<number>(records(w).length).toBe(140);
+	});
+
+	test("only the harnesses with sessions to run are checked", async () => {
+		const h = host();
+		h.ruleFiles.set(AGY_RULE, undefined);
+		const w = world(ok, new Map(), h);
+		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<string>(report.stop).toBe("none");
+		expect<number>(w.calls.filter((c) => isStatus(c.command)).length).toBe(1);
+	});
+
+	const FIX_SETUP = "run aimailbox setup";
+	type Failure = {
+		name: string;
+		harness: "claude" | "agy" | "both";
+		prepare(h: Host): void;
+		reply?: (call: Call) => Reply | undefined;
+		says: string[];
+		statusCalls: number;
+	};
+	const cases_: Failure[] = [
+		{
+			name: "the Claude Code rule file is missing",
+			harness: "both",
+			prepare: (h) => h.ruleFiles.set(CLAUDE_RULE, undefined),
+			says: [
+				`the Claude Code rule file ${CLAUDE_RULE} is missing or not readable`,
+				FIX_SETUP,
+				"never CLAUDE_CONFIG_DIR",
+			],
+			statusCalls: 0,
+		},
+		{
+			name: "the Claude Code rule file is someone else's",
+			harness: "claude",
+			prepare: (h) => h.ruleFiles.set(CLAUDE_RULE, "# my own rule\n"),
+			says: [
+				`the Claude Code rule file ${CLAUDE_RULE} is not the one setup writes`,
+				FIX_SETUP,
+			],
+			statusCalls: 0,
+		},
+		{
+			name: "the Claude Code rule path holds the Antigravity text",
+			harness: "claude",
+			prepare: (h) => h.ruleFiles.set(CLAUDE_RULE, agyRuleText()),
+			says: [`${CLAUDE_RULE} is not the one setup writes`],
+			statusCalls: 0,
+		},
+		{
+			name: "the Antigravity rule file is missing",
+			harness: "agy",
+			prepare: (h) => h.ruleFiles.set(AGY_RULE, undefined),
+			says: [
+				`the Antigravity rule file ${AGY_RULE} is missing or not readable`,
+				FIX_SETUP,
+			],
+			statusCalls: 0,
+		},
+		{
+			name: "the Antigravity rule path holds the Claude Code text",
+			harness: "both",
+			prepare: (h) => h.ruleFiles.set(AGY_RULE, claudeRuleText()),
+			says: [
+				`the Antigravity rule file ${AGY_RULE} is not the one setup writes`,
+			],
+			statusCalls: 0,
+		},
+		{
+			name: "aimailbox status exits 3 inside the claude sandbox (a launcher whose checkout is not bound)",
+			harness: "both",
+			prepare: () => {},
+			reply: (call) =>
+				isStatus(call.command) && call.command.includes(`${HOME}/.claude`)
+					? { exit: 3, stdout: "", timedOut: false }
+					: undefined,
+			says: [
+				"aimailbox status did not exit 0 inside the claude sandbox (exit 3)",
+				FIX_SETUP,
+				"the checkout setup was run from",
+			],
+			statusCalls: 1,
+		},
+		{
+			name: "aimailbox status is not found inside the agy sandbox",
+			harness: "agy",
+			prepare: () => {},
+			reply: (call) =>
+				isStatus(call.command)
+					? { exit: 127, stdout: "", timedOut: false }
+					: undefined,
+			says: [
+				"aimailbox status did not exit 0 inside the agy sandbox (exit 127)",
+			],
+			statusCalls: 1,
+		},
+		{
+			name: "aimailbox status times out",
+			harness: "claude",
+			prepare: () => {},
+			reply: (call) =>
+				isStatus(call.command)
+					? { exit: null, stdout: "", timedOut: true }
+					: undefined,
+			says: ["did not exit 0 inside the claude sandbox (timed out)"],
+			statusCalls: 1,
+		},
+		{
+			name: "the second harness's status fails after the first passed",
+			harness: "both",
+			prepare: () => {},
+			reply: (call) =>
+				isStatus(call.command) && call.command.includes(`${HOME}/.gemini`)
+					? { exit: 1, stdout: "", timedOut: false }
+					: undefined,
+			says: ["inside the agy sandbox (exit 1)"],
+			statusCalls: 2,
+		},
+		{
+			name: "the preflight sandbox cannot be started (a link at a mount source)",
+			harness: "claude",
+			prepare: (h) => h.entries.set(`${HOME}/.bun`, LINK),
+			says: [
+				"the claude sandbox for aimailbox status could not be started",
+				`${HOME}/.bun`,
+			],
+			statusCalls: 0,
+		},
+	];
+	for (const c of cases_) {
+		test(`${c.name}: the run stops before any paid call, nothing is recorded, not counted as a failed session`, async () => {
+			const h = host();
+			c.prepare(h);
+			const w = world((call) => c.reply?.(call) ?? ok(call), new Map(), h);
+			const report = await runAll(
+				c.harness === "both" ? plan() : plan("--harness", c.harness),
+				w.deps,
+				w.options,
+			);
+			expect<string>(report.stop).toBe("preflight");
+			expect<number>(paid(w.calls).length).toBe(0);
+			expect<number>(w.calls.filter((x) => isStatus(x.command)).length).toBe(
+				c.statusCalls,
+			);
+			expect<number>(report.recorded).toBe(0);
+			expect<number>(report.failed).toBe(0);
+			expect<number>(w.files.size).toBe(0);
+			const text = report.lines.join("\n");
+			expect<string>(text).toContain(
+				"stopped before any session: preflight failed:",
+			);
+			for (const part of c.says) expect<string>(text).toContain(part);
+			expect<string>(text).toContain(
+				"a failed preflight, not a failed session",
+			);
+		});
+	}
+
+	test("main exits 3 on a failed preflight", async () => {
+		const h = host();
+		h.ruleFiles.set(CLAUDE_RULE, undefined);
+		const w = world(ok, new Map(), h);
+		const out = await main(
+			["--scratch-root", ROOT, "--harness", "claude", "--yes"],
+			w.context,
+		);
+		expect<number>(out.exit).toBe(3);
+		expect<string>(out.stdout).toContain("preflight failed");
+	});
+
+	test("the plan names the preflight", () => {
+		const text = printPlan(plan(), NO_LISTING);
+		expect<string>(text).toContain(
+			`preflight: after the version calls and before any paid call, the host checks that ${CLAUDE_RULE} (never CLAUDE_CONFIG_DIR: the sandbox reads ${HOME}/.claude) and ${AGY_RULE} are the files setup writes, for each harness run, and aimailbox status must exit 0 inside each harness's sandbox (no model call); a failure stops the run before the first session, is not retried and is not counted as a failed session`,
 		);
 	});
 });
