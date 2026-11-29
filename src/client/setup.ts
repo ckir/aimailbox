@@ -5,6 +5,7 @@
 import { DEFAULT_POLICY } from "../core/policy.ts";
 import { type Harness, harnessDir, selectHarnesses } from "./harnesses.ts";
 import {
+	blockingAncestor,
 	isDirectoryFollowing,
 	type Managed,
 	stoppedLine,
@@ -48,42 +49,52 @@ function dirname(path: string): string {
 	return cut <= 0 ? "/" : path.slice(0, cut);
 }
 
+/** An outcome, and the path a refusal's `next:` line names. */
+type Outcome = { outcome: string; at: string };
+
 /** The state directory: created when missing, otherwise left as the human has it. */
 async function stateDirectory(
 	seam: Seam,
 	dir: string,
 	dryRun: boolean,
-): Promise<string> {
+): Promise<Outcome> {
 	const kind = await seam.fs.kind(dir);
 	if (kind === "missing") {
-		if (dryRun) return "would create";
+		// capstone R2-1: an ancestor that is not a directory refuses it in a dry run too
+		const block = await blockingAncestor(seam, dir);
+		if (block !== undefined) return { outcome: NOT_OURS, at: block };
+		if (dryRun) return { outcome: "would create", at: dir };
 		await seam.fs.mkdirp(dir, 0o700);
-		return "created";
+		return { outcome: "created", at: dir };
 	}
 	// a link to a directory is the human's choice; a link to a file, a FIFO or nothing is not one
-	if (await isDirectoryFollowing(seam, dir)) return "unchanged";
-	return NOT_OURS;
+	if (await isDirectoryFollowing(seam, dir)) {
+		return { outcome: "unchanged", at: dir };
+	}
+	return { outcome: NOT_OURS, at: dir };
 }
 
-/** The default policy, written only where no entry of any kind exists. */
+/** The default policy, written only where no entry of any kind exists, in a directory that is one. */
 async function policyFile(
 	seam: Seam,
 	file: string,
 	dryRun: boolean,
-): Promise<string> {
-	if (await seam.fs.entryExists(file)) return "unchanged";
-	if (dryRun) return "would create";
+): Promise<Outcome> {
+	if (await seam.fs.entryExists(file))
+		return { outcome: "unchanged", at: file };
+	// capstone R2-1: a policy directory (or an ancestor) that is not a directory refuses the
+	// policy in a dry run and a real run alike; the real run's mkdirp would throw there
+	const block = await blockingAncestor(seam, dirname(file));
+	if (block !== undefined) return { outcome: NOT_OURS, at: block };
+	if (dryRun) return { outcome: "would create", at: file };
 	await seam.fs.mkdirp(dirname(file), 0o700);
 	await seam.fs.writeTextAtomic(
 		file,
 		`${JSON.stringify(DEFAULT_POLICY, null, 2)}\n`,
 		0o600,
 	);
-	return "created";
+	return { outcome: "created", at: file };
 }
-
-/** An outcome, and the path a refusal's `next:` line names. */
-type Outcome = { outcome: string; at: string };
 
 async function launcherFile(
 	seam: Seam,
@@ -95,13 +106,8 @@ async function launcherFile(
 		return { outcome: BUN_TOO_OLD, at: file };
 	// capstone AB-2: a bin directory that exists but is not a directory refuses the launcher, so a
 	// dry run and a real run agree (mkdirp would throw only in the real run)
-	const bin = dirname(file);
-	if (
-		(await seam.fs.kind(bin)) !== "missing" &&
-		!(await isDirectoryFollowing(seam, bin))
-	) {
-		return { outcome: NOT_OURS, at: bin };
-	}
+	const binBlock = await blockingAncestor(seam, dirname(file));
+	if (binBlock !== undefined) return { outcome: NOT_OURS, at: binBlock };
 	const content = launcherText(runtime);
 	if (content === undefined) return { outcome: UNSAFE_PATH, at: file };
 	const managed: Managed = {
@@ -121,12 +127,12 @@ async function ruleFile(
 	dryRun: boolean,
 ): Promise<Outcome> {
 	// a harness the human named gets its directory; a found one has it already
-	const kind = await seam.fs.kind(harness.dir);
-	if (kind === "missing") {
-		if (named && !dryRun) await seam.fs.mkdirp(harness.dir, 0o755);
-	} else if (!(await isDirectoryFollowing(seam, harness.dir))) {
-		// capstone SC-1: a named harness directory that is not a directory is refused, never a throw
-		return { outcome: NOT_OURS, at: harness.dir };
+	// capstone SC-1 and R2-1: a named harness directory (or an ancestor of a missing one) that is
+	// not a directory is refused, never a throw
+	const block = await blockingAncestor(seam, harness.dir);
+	if (block !== undefined) return { outcome: NOT_OURS, at: block };
+	if (named && !dryRun && (await seam.fs.kind(harness.dir)) === "missing") {
+		await seam.fs.mkdirp(harness.dir, 0o755);
 	}
 	return writeManagedAt(seam, harness.file, dryRun);
 }
@@ -194,26 +200,14 @@ export async function runSetup(
 		text: [...out, ...items.map(itemLine), stoppedLine(label)].join("\n"),
 		exit: 3,
 	});
-	const plain = async (
-		outcome: Promise<string>,
-		at: string,
-	): Promise<Outcome> => ({
-		outcome: await outcome,
-		at,
-	});
-
 	if (
 		!(await add("state directory", data, () =>
-			plain(stateDirectory(seam, data, dryRun), data),
+			stateDirectory(seam, data, dryRun),
 		))
 	) {
 		return stopped("state directory");
 	}
-	if (
-		!(await add("policy", policy, () =>
-			plain(policyFile(seam, policy, dryRun), policy),
-		))
-	) {
+	if (!(await add("policy", policy, () => policyFile(seam, policy, dryRun)))) {
 		return stopped("policy");
 	}
 	const launcherPath = `${bin}/aimailbox`;

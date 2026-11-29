@@ -557,6 +557,53 @@ describe("the harness choice and the launcher", () => {
 		});
 	}
 
+	test("--harness none reads nothing about the rule files: a rule path that cannot be read changes neither the lines nor the exit (capstone R2-4)", async () => {
+		const p = place();
+		await installed(p);
+		fs.writeFileSync(p.agyRule, "# a foreign rule\n");
+		const base = seamFor(p);
+		const touched: string[] = [];
+		const ruleDirs = [p.claude, p.agy];
+		const watched: Seam = {
+			...base,
+			fs: {
+				...base.fs,
+				async kind(file) {
+					if (ruleDirs.some((dir) => file.startsWith(`${dir}/`))) {
+						touched.push(file);
+						throw new Error("permission denied");
+					}
+					return base.fs.kind(file);
+				},
+				async readText(file, cap) {
+					if (ruleDirs.some((dir) => file.startsWith(`${dir}/`))) {
+						touched.push(file);
+					}
+					return base.fs.readText(file, cap);
+				},
+			},
+		};
+		const result = await runUninstall(watched, {
+			harness: "none",
+			policy: true,
+			store: false,
+			dryRun: false,
+		});
+		expect<unknown>(lines(result.text)).toEqual(
+			report(p, {
+				launcher: "kept (--harness none)",
+				policy: "removed (held 0 rules)",
+				store: "kept",
+				journal: "kept",
+			}),
+		);
+		expect<unknown>(result.exit).toBe(0);
+		expect<unknown>(touched).toEqual([]);
+		expect<unknown>(fs.readFileSync(p.claudeRule, "utf8")).toBe(
+			claudeRuleText(),
+		);
+	});
+
 	test("--harness none with nothing at the launcher path says absent", async () => {
 		const p = place();
 		writePolicy(p, policyOf([]));

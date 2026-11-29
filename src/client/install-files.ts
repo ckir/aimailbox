@@ -40,6 +40,27 @@ export async function isDirectoryFollowing(
 	return target !== undefined && (await seam.fs.kind(target)) === "directory";
 }
 
+/**
+ * The path that blocks creating `path` (capstone R2-1): `path` itself, or the nearest of its
+ * ancestors that exists, when that entry is not a directory (or a link to one); undefined when
+ * the nearest existing entry is a directory, so `mkdirp` can create the rest. A dry run and a
+ * real run then agree, because the real run's `mkdirp` would throw exactly there.
+ */
+export async function blockingAncestor(
+	seam: Seam,
+	path: string,
+): Promise<string | undefined> {
+	let current = path;
+	for (;;) {
+		if ((await seam.fs.kind(current)) !== "missing") {
+			return (await isDirectoryFollowing(seam, current)) ? undefined : current;
+		}
+		const parent = dirname(current);
+		if (parent === current) return undefined;
+		current = parent;
+	}
+}
+
 /** The last line of a setup or uninstall that a seam throw stopped at `label`; no error text. */
 export function stoppedLine(label: string): string {
 	return `stopped at ${label}: the client failed; the items above were done; run it again after fixing the cause`;

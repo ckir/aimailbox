@@ -135,9 +135,10 @@ export async function runUninstall(
 		below: [],
 	};
 
-	// which own rule files exist now, in both harnesses' places, selected or not
+	// which own rule files exist now, in both harnesses' places, selected or not; with
+	// `--harness none` nothing about them is read (capstone R2-4): the launcher is kept anyway
 	const ownBefore = new Map<HarnessName, boolean>();
-	for (const name of NAMES) {
+	for (const name of choice === "none" ? [] : NAMES) {
 		const file = ruleFile(seam, name);
 		ownBefore.set(name, file !== undefined && (await isOwn(seam, file)));
 	}

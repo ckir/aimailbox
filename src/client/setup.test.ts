@@ -1101,6 +1101,100 @@ describe("a path that should be a directory but is not one (capstone AB-2, SC-1)
 		});
 	}
 
+	for (const [label, make] of [
+		["a regular file", (dir: string) => fs.writeFileSync(dir, "a file\n")],
+		[
+			"a FIFO",
+			(dir: string) => {
+				const made = Bun.spawnSync(["mkfifo", dir]);
+				if (made.exitCode !== 0) throw new Error("mkfifo failed");
+			},
+		],
+		[
+			"a dangling symlink",
+			(dir: string) => fs.symlinkSync(`${dir}-nowhere`, dir),
+		],
+	] as const) {
+		test(`the policy directory (AIMAILBOX_CONFIG_DIR) as ${label}: the policy is refused in the dry run and the real run alike, exit 1 (capstone R2-1)`, async () => {
+			const p = place();
+			bothHarnesses(p);
+			const config = `${p.dir}/config`;
+			make(config);
+			const env = { PATH: p.bin, AIMAILBOX_CONFIG_DIR: config };
+			const r = await both(p, {}, { env });
+			expect<unknown>(r.real).toEqual(r.dry);
+			expect<unknown>(r.real).toEqual([
+				`state directory ${p.data}: created`,
+				`policy ${config}/policy.json: refused (not a file setup owns)`,
+				`launcher ${p.launcher}: created`,
+				`rule (claude) ${p.claudeRule}: created`,
+				`rule (agy) ${p.agyRule}: created`,
+				`next: move or remove ${config}, then run setup again`,
+			]);
+			expect<unknown>(r.exits).toEqual([1, 1]);
+			expect<unknown>(exists(`${config}-nowhere`)).toBe(false);
+		});
+	}
+
+	test("the policy directory as a symlink to a directory is used: the policy is created there", async () => {
+		const p = place();
+		fs.mkdirSync(`${p.dir}/real-config`);
+		fs.symlinkSync(`${p.dir}/real-config`, `${p.dir}/config`);
+		const env = { PATH: p.bin, AIMAILBOX_CONFIG_DIR: `${p.dir}/config` };
+		const r = await both(p, {}, { env });
+		expect<unknown>(r.dry).toContain(
+			`policy ${p.dir}/config/policy.json: created`,
+		);
+		expect<unknown>(r.real).toContain(
+			`policy ${p.dir}/config/policy.json: created`,
+		);
+		expect<unknown>(r.exits).toEqual([0, 0]);
+		expect<unknown>(exists(`${p.dir}/real-config/policy.json`)).toBe(true);
+	});
+
+	for (const [name, variable, label] of [
+		["the state directory", "AIMAILBOX_DATA_DIR", "state directory"],
+		["the policy directory", "AIMAILBOX_CONFIG_DIR", "policy"],
+		["the bin directory", "AIMAILBOX_BIN_DIR", "launcher"],
+	] as const) {
+		test(`${name} below a regular file is refused at that file, in the dry run and the real run alike`, async () => {
+			const p = place();
+			const file = `${p.dir}/plain`;
+			fs.writeFileSync(file, "a file\n");
+			const env: Record<string, string> = { PATH: "/usr/bin" };
+			env[variable] = `${file}/sub`;
+			const r = await both(p, {}, { env });
+			expect<unknown>(r.real).toEqual(r.dry);
+			expect<unknown>(
+				r.real.some(
+					(line) =>
+						line.startsWith(`${label} ${file}/sub`) &&
+						line.endsWith(": refused (not a file setup owns)"),
+				),
+			).toBe(true);
+			expect<unknown>(r.real).toContain(
+				`next: move or remove ${file}, then run setup again`,
+			);
+			expect<unknown>(r.exits).toEqual([1, 1]);
+		});
+	}
+
+	test("CLAUDE_CONFIG_DIR below a regular file with --harness claude: the rule is refused at that file, never a throw", async () => {
+		const p = place();
+		const file = `${p.dir}/plain`;
+		fs.writeFileSync(file, "a file\n");
+		const env = { PATH: p.bin, CLAUDE_CONFIG_DIR: `${file}/claude` };
+		const r = await both(p, { harness: "claude" }, { env });
+		expect<unknown>(r.real).toEqual(r.dry);
+		expect<unknown>(r.real).toContain(
+			`rule (claude) ${file}/claude/rules/aimailbox.md: refused (not a file setup owns)`,
+		);
+		expect<unknown>(r.real).toContain(
+			`next: move or remove ${file}, then run setup again`,
+		);
+		expect<unknown>(r.exits).toEqual([1, 1]);
+	});
+
 	test("~/.local/bin a regular file: the launcher is refused, the rules with it, in the dry run and the real run alike, exit 1", async () => {
 		const p = place();
 		bothHarnesses(p);
