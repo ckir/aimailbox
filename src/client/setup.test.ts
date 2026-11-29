@@ -908,20 +908,29 @@ describe("a seam that fails halfway", () => {
 		expect<unknown>(exists(p.launcher)).toBe(false);
 	});
 
-	test("~/.local/bin a regular file: the state directory and the policy are created, then it stops at the launcher", async () => {
+	test("a mkdirp that throws for the bin directory stops at the launcher, after the state directory and the policy", async () => {
 		const p = place();
 		bothHarnesses(p);
-		fs.mkdirSync(path.dirname(p.bin), { recursive: true });
-		fs.writeFileSync(p.bin, "not a directory\n");
 		const before = tree(p.home);
-		const result = await runSetup(seamFor(p), { dryRun: false });
+		const base = seamFor(p);
+		const failing: Seam = {
+			...base,
+			fs: {
+				...base.fs,
+				async mkdirp(dir, dirMode) {
+					if (dir === p.bin) throw new Error("permission denied");
+					return base.fs.mkdirp(dir, dirMode);
+				},
+			},
+		};
+		const result = await runSetup(failing, { dryRun: false });
 		expect<unknown>(lines(result.text)).toEqual([
 			`state directory ${p.data}: created`,
 			`policy ${p.policy}: created`,
 			stoppedAt("launcher"),
 		]);
 		expect<unknown>(result.exit).toBe(3);
-		expect<unknown>(fs.readFileSync(p.bin, "utf8")).toBe("not a directory\n");
+		expect<unknown>(result.text.includes("permission denied")).toBe(false);
 		// nothing besides the two items (and their parent directories) changed
 		expect<unknown>(tree(p.home).sort()).toEqual(
 			[
@@ -929,20 +938,29 @@ describe("a seam that fails halfway", () => {
 				".config",
 				".config/aimailbox",
 				".config/aimailbox/policy.json",
+				".local",
 				".local/share",
 				".local/share/aimailbox",
 			].sort(),
 		);
 	});
 
-	test("a dangling ~/.claude with --harness claude stops at the rule, after the launcher was written", async () => {
+	test("a write that throws for the Claude rule stops at the rule, after the launcher was written", async () => {
 		const p = place();
-		fs.symlinkSync(`${p.dir}/nowhere`, p.claude);
+		bothHarnesses(p);
 		const before = tree(p.home);
-		const result = await runSetup(seamFor(p), {
-			harness: "claude",
-			dryRun: false,
-		});
+		const base = seamFor(p);
+		const failing: Seam = {
+			...base,
+			fs: {
+				...base.fs,
+				async writeTextAtomic(file, text, fileMode) {
+					if (file === p.claudeRule) throw new Error("disk full");
+					return base.fs.writeTextAtomic(file, text, fileMode);
+				},
+			},
+		};
+		const result = await runSetup(failing, { dryRun: false });
 		expect<unknown>(lines(result.text)).toEqual([
 			`state directory ${p.data}: created`,
 			`policy ${p.policy}: created`,
@@ -950,11 +968,12 @@ describe("a seam that fails halfway", () => {
 			stoppedAt("rule (claude)"),
 		]);
 		expect<unknown>(result.exit).toBe(3);
-		expect<unknown>(exists(`${p.dir}/nowhere`)).toBe(false);
-		expect<unknown>(fs.readlinkSync(p.claude)).toBe(`${p.dir}/nowhere`);
+		expect<unknown>(exists(p.claudeRule)).toBe(false);
+		expect<unknown>(exists(p.agyRule)).toBe(false);
 		expect<unknown>(tree(p.home).sort()).toEqual(
 			[
 				...before,
+				".claude/rules",
 				".config",
 				".config/aimailbox",
 				".config/aimailbox/policy.json",
@@ -965,6 +984,155 @@ describe("a seam that fails halfway", () => {
 				".local/share/aimailbox",
 			].sort(),
 		);
+	});
+});
+
+describe("a path that should be a directory but is not one (capstone AB-2, SC-1)", () => {
+	/** A dry run, then the real run: the outcome lines with `would ` removed, and both exit codes. */
+	async function both(
+		p: Place,
+		options: { harness?: "claude" | "agy" | "all" } = {},
+		seamOptions: Options = {},
+	): Promise<{ dry: string[]; real: string[]; exits: number[] }> {
+		const dry = await runSetup(seamFor(p, seamOptions), {
+			...options,
+			dryRun: true,
+		});
+		const real = await runSetup(seamFor(p, seamOptions), {
+			...options,
+			dryRun: false,
+		});
+		const plain = (text: string): string[] =>
+			lines(text)
+				.filter((line) => !line.startsWith("next: run aimailbox status"))
+				.map((line) =>
+					line
+						.replace(": would create", ": created")
+						.replace(": would update", ": updated"),
+				);
+		return {
+			dry: plain(dry.text),
+			real: plain(real.text),
+			exits: [dry.exit, real.exit],
+		};
+	}
+
+	for (const [label, make] of [
+		[
+			"a symlink to a regular file",
+			(p: Place) => {
+				fs.writeFileSync(`${p.dir}/plain`, "a file");
+				fs.symlinkSync(`${p.dir}/plain`, p.data);
+			},
+		],
+		[
+			"a symlink to a FIFO",
+			(p: Place) => {
+				const made = Bun.spawnSync(["mkfifo", `${p.dir}/fifo`]);
+				if (made.exitCode !== 0) throw new Error("mkfifo failed");
+				fs.symlinkSync(`${p.dir}/fifo`, p.data);
+			},
+		],
+	] as const) {
+		test(`the state directory as ${label} is refused, in the dry run and the real run alike`, async () => {
+			const p = place();
+			bothHarnesses(p);
+			fs.mkdirSync(path.dirname(p.data), { recursive: true });
+			make(p);
+			const r = await both(p);
+			expect<unknown>(r.real).toEqual(r.dry);
+			expect<unknown>(r.real).toContain(
+				`state directory ${p.data}: refused (not a file setup owns)`,
+			);
+			expect<unknown>(r.real).toContain(
+				`next: move or remove ${p.data}, then run setup again`,
+			);
+			expect<unknown>(r.exits).toEqual([1, 1]);
+		});
+	}
+
+	test("~/.claude a regular file is not a harness found: no Claude rule line, the dry run and the real run agree, exit 0", async () => {
+		const p = place();
+		fs.writeFileSync(p.claude, "a file\n");
+		fs.mkdirSync(p.agy);
+		const r = await both(p);
+		expect<unknown>(r.real).toEqual(r.dry);
+		expect<unknown>(r.real).toEqual([
+			`state directory ${p.data}: created`,
+			`policy ${p.policy}: created`,
+			`launcher ${p.launcher}: created`,
+			`rule (agy) ${p.agyRule}: created`,
+		]);
+		expect<unknown>(r.exits).toEqual([0, 0]);
+		expect<unknown>(fs.readFileSync(p.claude, "utf8")).toBe("a file\n");
+	});
+
+	test("a ~/.claude that is a symlink to a directory is still found", async () => {
+		const p = place();
+		fs.mkdirSync(`${p.dir}/dotfiles-claude`);
+		fs.symlinkSync(`${p.dir}/dotfiles-claude`, p.claude);
+		const result = await runSetup(seamFor(p), { dryRun: true });
+		expect<unknown>(lines(result.text)).toContain(
+			`rule (claude) ${p.claudeRule}: would create`,
+		);
+	});
+
+	for (const [label, make] of [
+		["a regular file", (p: Place) => fs.writeFileSync(p.claude, "a file\n")],
+		[
+			"a dangling symlink",
+			(p: Place) => fs.symlinkSync(`${p.dir}/nowhere`, p.claude),
+		],
+	] as const) {
+		test(`--harness claude with ~/.claude ${label}: the rule is refused, never a throw, and the dry run and the real run agree`, async () => {
+			const p = place();
+			make(p);
+			const r = await both(p, { harness: "claude" });
+			expect<unknown>(r.real).toEqual(r.dry);
+			expect<unknown>(r.real).toEqual([
+				`state directory ${p.data}: created`,
+				`policy ${p.policy}: created`,
+				`launcher ${p.launcher}: created`,
+				`rule (claude) ${p.claudeRule}: refused (not a file setup owns)`,
+				`next: move or remove ${p.claude}, then run setup again`,
+			]);
+			expect<unknown>(r.exits).toEqual([1, 1]);
+			expect<unknown>(exists(`${p.dir}/nowhere`)).toBe(false);
+		});
+	}
+
+	test("~/.local/bin a regular file: the launcher is refused, the rules with it, in the dry run and the real run alike, exit 1", async () => {
+		const p = place();
+		bothHarnesses(p);
+		fs.mkdirSync(path.dirname(p.bin), { recursive: true });
+		fs.writeFileSync(p.bin, "not a directory\n");
+		const r = await both(p);
+		expect<unknown>(r.real).toEqual(r.dry);
+		expect<unknown>(r.real).toEqual([
+			`state directory ${p.data}: created`,
+			`policy ${p.policy}: created`,
+			`launcher ${p.launcher}: refused (not a file setup owns)`,
+			`rule (claude) ${p.claudeRule}: refused (the launcher was refused)`,
+			`rule (agy) ${p.agyRule}: refused (the launcher was refused)`,
+			`next: move or remove ${p.bin}, then run setup again`,
+		]);
+		expect<unknown>(r.exits).toEqual([1, 1]);
+		expect<unknown>(fs.readFileSync(p.bin, "utf8")).toBe("not a directory\n");
+	});
+
+	test("AIMAILBOX_BIN_DIR a regular file: the launcher is refused, in the dry run and the real run alike", async () => {
+		const p = place();
+		const bin = `${p.dir}/mybin`;
+		fs.writeFileSync(bin, "not a directory\n");
+		const r = await both(p, {}, { env: { PATH: bin, AIMAILBOX_BIN_DIR: bin } });
+		expect<unknown>(r.real).toEqual(r.dry);
+		expect<unknown>(r.real).toContain(
+			`launcher ${bin}/aimailbox: refused (not a file setup owns)`,
+		);
+		expect<unknown>(r.real).toContain(
+			`next: move or remove ${bin}, then run setup again`,
+		);
+		expect<unknown>(r.exits).toEqual([1, 1]);
 	});
 });
 

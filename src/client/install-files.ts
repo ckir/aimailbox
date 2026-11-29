@@ -24,6 +24,22 @@ type State =
 	/** `at`: the first path that failed its check, a below-directory or the file itself. */
 	| { state: "refused"; at: string };
 
+/**
+ * True when `path` is a directory, or a symbolic link whose target resolves to a directory
+ * (capstone AB-2, SC-1): a link to a regular file, a FIFO or nothing is not one, though the
+ * human may point a harness or state directory at a real directory elsewhere.
+ */
+export async function isDirectoryFollowing(
+	seam: Seam,
+	path: string,
+): Promise<boolean> {
+	const kind = await seam.fs.kind(path);
+	if (kind === "directory") return true;
+	if (kind !== "symlink") return false;
+	const target = await seam.fs.realPath(path);
+	return target !== undefined && (await seam.fs.kind(target)) === "directory";
+}
+
 /** The last line of a setup or uninstall that a seam throw stopped at `label`; no error text. */
 export function stoppedLine(label: string): string {
 	return `stopped at ${label}: the client failed; the items above were done; run it again after fixing the cause`;

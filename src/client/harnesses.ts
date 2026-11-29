@@ -1,7 +1,7 @@
 // The two harnesses setup writes a rule for, and where each keeps it. The directory checks
 // and every write go through install-files.ts; this file only knows names and paths.
 
-import type { Managed } from "./install-files.ts";
+import { isDirectoryFollowing, type Managed } from "./install-files.ts";
 import { stripSlashes, underHome, usable } from "./paths.ts";
 import {
 	agyRuleText,
@@ -76,7 +76,14 @@ export async function selectHarnesses(
 	for (const name of names) {
 		const found = harness(seam, name);
 		if (found === undefined) continue;
-		if (choice === undefined && !(await seam.fs.exists(found.dir))) continue;
+		// a harness is found only when its directory is one (capstone SC-1): `exists` is true
+		// for a regular file too
+		if (
+			choice === undefined &&
+			!(await isDirectoryFollowing(seam, found.dir))
+		) {
+			continue;
+		}
 		picked.push(found);
 	}
 	return picked;

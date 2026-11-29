@@ -141,7 +141,8 @@ export async function runUninstall(
 		const file = ruleFile(seam, name);
 		ownBefore.set(name, file !== undefined && (await isOwn(seam, file)));
 	}
-	const launcherOurs = await isOwn(seam, launcher);
+	// `--harness none` touches no launcher (design 4, 4.3): it is not even read (capstone PP-1)
+	const launcherOurs = choice !== "none" && (await isOwn(seam, launcher));
 
 	const items: Item[] = [];
 	const line = (item: Item): string =>
@@ -183,7 +184,11 @@ export async function runUninstall(
 		(name) => ownBefore.get(name) === true && !gone.has(name),
 	);
 	const launcherDone = await add("launcher", launcherPath, async () => {
-		if (launcherOurs && choice === "none") return "kept (--harness none)";
+		if (choice === "none") {
+			return (await seam.fs.kind(launcherPath)) === "missing"
+				? "absent"
+				: "kept (--harness none)";
+		}
 		if (launcherOurs && remaining.length > 0) {
 			return `kept (an own rule file remains: ${remaining.join(", ")})`;
 		}

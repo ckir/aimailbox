@@ -496,6 +496,98 @@ describe("the harness choice and the launcher", () => {
 		);
 	});
 
+	for (const [label, make] of [
+		[
+			"a foreign file",
+			(p: Place) => fs.writeFileSync(p.launcher, "#!/bin/sh\necho mine\n"),
+		],
+		[
+			"a symlink",
+			(p: Place) => {
+				fs.writeFileSync(`${p.dir}/target`, "target\n");
+				fs.symlinkSync(`${p.dir}/target`, p.launcher);
+			},
+		],
+		["a directory", (p: Place) => fs.mkdirSync(p.launcher)],
+	] as const) {
+		test(`--harness none --policy with ${label} at the launcher path: kept, untouched, exit 0 (capstone PP-1)`, async () => {
+			const p = place();
+			fs.mkdirSync(p.bin, { recursive: true });
+			make(p);
+			writePolicy(p, policyOf([]));
+			age(p.home);
+			const before = snapshot(p.home).filter(
+				(entry) =>
+					!entry.startsWith(`${p.policy} `) &&
+					!entry.startsWith(`${path.dirname(p.policy)} `),
+			);
+			const base = seamFor(p);
+			const reads: string[] = [];
+			const watched: Seam = {
+				...base,
+				fs: {
+					...base.fs,
+					async readText(file, cap) {
+						reads.push(file);
+						return base.fs.readText(file, cap);
+					},
+				},
+			};
+			const result = await runUninstall(watched, {
+				harness: "none",
+				policy: true,
+				store: false,
+				dryRun: false,
+			});
+			expect<unknown>(lines(result.text)).toEqual(
+				report(p, {
+					launcher: "kept (--harness none)",
+					policy: "removed (held 0 rules)",
+					store: "kept",
+					journal: "kept",
+				}),
+			);
+			expect<unknown>(result.exit).toBe(0);
+			expect<unknown>(reads.includes(p.launcher)).toBe(false);
+			expect<unknown>(
+				snapshot(p.home).filter(
+					(entry) => !entry.startsWith(`${path.dirname(p.policy)} `),
+				),
+			).toEqual(before);
+		});
+	}
+
+	test("--harness none with nothing at the launcher path says absent", async () => {
+		const p = place();
+		writePolicy(p, policyOf([]));
+		const result = await runUninstall(seamFor(p), {
+			harness: "none",
+			policy: true,
+			store: false,
+			dryRun: false,
+		});
+		expect<unknown>(lines(result.text)).toContain(
+			`launcher ${p.launcher}: absent`,
+		);
+		expect<unknown>(result.exit).toBe(0);
+	});
+
+	test("a foreign launcher while an own agy rule remains under --harness claude is refused, not kept", async () => {
+		const p = place();
+		await installed(p);
+		const text = "#!/bin/sh\necho someone else's program\n";
+		fs.writeFileSync(p.launcher, text);
+		const result = await runUninstall(seamFor(p), {
+			...FULL,
+			harness: "claude",
+		});
+		expect<unknown>(lines(result.text)).toContain(
+			`launcher ${p.launcher}: refused (not a file setup owns)`,
+		);
+		expect<unknown>(result.exit).toBe(1);
+		expect<unknown>(fs.readFileSync(p.launcher, "utf8")).toBe(text);
+	});
+
 	test("both own rule files remaining are named, claude then agy", async () => {
 		const p = place();
 		await installed(p);

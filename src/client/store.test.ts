@@ -650,6 +650,33 @@ describe("countStore: counting without opening for writes", () => {
 		).toEqual({ n: 1 });
 	});
 
+	test("a database of someone else's with user_version 0 and a table is unreadable, not 0, 0, 0 (capstone BS-3)", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const db = new Database(dbPath);
+		db.run("CREATE TABLE other (x INTEGER)");
+		db.run("INSERT INTO other VALUES (1)");
+		db.close();
+		const before = fingerprint(dbPath);
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+		expect<unknown>(fingerprint(dbPath)).toBe(before);
+	});
+
+	test("a database with user_version 0 and nothing in it counts 0, 0, 0", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const db = new Database(dbPath);
+		db.run("PRAGMA user_version = 0");
+		db.run("CREATE TABLE gone (x INTEGER)");
+		db.run("DROP TABLE gone");
+		db.close();
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: true,
+			value: { pending: 0, localOnly: 0, drafts: 0 },
+		});
+	});
+
 	test("a 0-byte file counts 0, 0, 0 and stays 0 bytes", () => {
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 		fs.writeFileSync(dbPath, "");

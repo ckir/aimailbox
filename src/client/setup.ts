@@ -4,7 +4,12 @@
 
 import { DEFAULT_POLICY } from "../core/policy.ts";
 import { type Harness, harnessDir, selectHarnesses } from "./harnesses.ts";
-import { type Managed, stoppedLine, writeManagedAt } from "./install-files.ts";
+import {
+	isDirectoryFollowing,
+	type Managed,
+	stoppedLine,
+	writeManagedAt,
+} from "./install-files.ts";
 import { bunVersionOk, isOwnLauncher, launcherText } from "./launcher.ts";
 import {
 	binDir,
@@ -55,8 +60,8 @@ async function stateDirectory(
 		await seam.fs.mkdirp(dir, 0o700);
 		return "created";
 	}
-	if (kind === "directory") return "unchanged";
-	if (kind === "symlink" && (await seam.fs.exists(dir))) return "unchanged";
+	// a link to a directory is the human's choice; a link to a file, a FIFO or nothing is not one
+	if (await isDirectoryFollowing(seam, dir)) return "unchanged";
 	return NOT_OURS;
 }
 
@@ -88,6 +93,15 @@ async function launcherFile(
 	const runtime = seam.runtime();
 	if (!bunVersionOk(runtime.bunVersion))
 		return { outcome: BUN_TOO_OLD, at: file };
+	// capstone AB-2: a bin directory that exists but is not a directory refuses the launcher, so a
+	// dry run and a real run agree (mkdirp would throw only in the real run)
+	const bin = dirname(file);
+	if (
+		(await seam.fs.kind(bin)) !== "missing" &&
+		!(await isDirectoryFollowing(seam, bin))
+	) {
+		return { outcome: NOT_OURS, at: bin };
+	}
 	const content = launcherText(runtime);
 	if (content === undefined) return { outcome: UNSAFE_PATH, at: file };
 	const managed: Managed = {
@@ -107,8 +121,12 @@ async function ruleFile(
 	dryRun: boolean,
 ): Promise<Outcome> {
 	// a harness the human named gets its directory; a found one has it already
-	if (named && !dryRun && (await seam.fs.kind(harness.dir)) === "missing") {
-		await seam.fs.mkdirp(harness.dir, 0o755);
+	const kind = await seam.fs.kind(harness.dir);
+	if (kind === "missing") {
+		if (named && !dryRun) await seam.fs.mkdirp(harness.dir, 0o755);
+	} else if (!(await isDirectoryFollowing(seam, harness.dir))) {
+		// capstone SC-1: a named harness directory that is not a directory is refused, never a throw
+		return { outcome: NOT_OURS, at: harness.dir };
 	}
 	return writeManagedAt(seam, harness.file, dryRun);
 }
