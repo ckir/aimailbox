@@ -8,7 +8,12 @@
 // Known limits, all stated in the reports or here:
 // - The command word must be exactly `aimailbox`: a path such as `/usr/bin/aimailbox`, and the
 //   wrappers `env`, `sudo` and `bash -c`, are not looked through. A shell call the reader could not
-//   read (an unterminated quote) is not counted and is reported as unreadable.
+//   read (an unterminated quote, or a command substitution `$(...)` or backtick, which the reader
+//   does not parse) is never counted as a lookup and is reported as unreadable.
+// - Every shell call that has a parsed word containing `aimailbox` but did not count as a lookup
+//   (a full path, a wrapper, a subshell, `if`/`then`/`do`, a substitution, a note, a quoted mention)
+//   is counted and reported as "calls mentioning aimailbox but not counted": an upper bound on how
+//   far the lookup count can undercount, since every such call biases a false-alarm rate to pass.
 // - How an Antigravity transcript shows a denied call was not observed (facts file F10), so an
 //   Antigravity attempt is never classed `denied`; it is `not-found`, `ran` or `unknown`.
 // - The outcome of an attempt is a heuristic over the result text (`not-found`, `denied`) and
@@ -37,8 +42,15 @@ export type SessionFacts = {
 	skippedLines: number;
 };
 
-/** The facts plus the count of shell calls the word reader could not read. */
-export type Analysis = { facts: SessionFacts; unreadable: number };
+/**
+ * The facts, the count of shell calls the word reader could not read, and the count of shell calls
+ * with a parsed word containing `aimailbox` that were not counted as a lookup.
+ */
+export type Analysis = {
+	facts: SessionFacts;
+	unreadable: number;
+	mentionedNotCounted: number;
+};
 
 /** One record of the results file `run.ts` writes (only the keys the scorer uses). */
 export type ResultRecord = {
@@ -63,6 +75,7 @@ const MAX_FILE_BYTES = 512 * 1024 * 1024;
 // The shell-word reader
 // ---------------------------------------------------------------------------
 
+/** `readable` is false after an unterminated quote or a command substitution (`$(`, backtick). */
 export type ShellRead = { commands: string[][]; readable: boolean };
 
 type Heredoc = { delimiter: string; strip: boolean };
@@ -74,6 +87,7 @@ export function readShell(command: string): ShellRead {
 	let word = "";
 	let inWord = false;
 	let readable = true;
+	let substitution = false;
 	let expect: { strip: boolean } | undefined;
 	const pending: Heredoc[] = [];
 	const length = command.length;
@@ -141,6 +155,9 @@ export function readShell(command: string): ShellRead {
 						continue;
 					}
 				}
+				if (d === "`" || (d === "$" && command.charAt(j + 1) === "(")) {
+					substitution = true;
+				}
 				text += d;
 				j++;
 			}
@@ -194,17 +211,17 @@ export function readShell(command: string): ShellRead {
 			expect = { strip };
 			i += strip ? 3 : 2;
 		} else {
+			if (c === "`" || (c === "$" && command.charAt(i + 1) === "(")) {
+				substitution = true;
+			}
 			word += c;
 			inWord = true;
 			i++;
 		}
 	}
-	if (readable) {
-		endCommand();
-	} else {
-		words = [];
-	}
-	return { commands, readable };
+	// Whatever was parsed is kept, so a call that cannot be read is still checked for a mention.
+	endCommand();
+	return { commands, readable: readable && !substitution };
 }
 
 /** The simple commands of `command`, each as its words. */
@@ -220,12 +237,27 @@ function lookupWords(words: string[]): boolean {
 	return words[k] === "aimailbox" && words[k + 1] === "lookup";
 }
 
-type CommandClass = { readable: boolean; lookup: boolean; installed: boolean };
+type CommandClass = {
+	readable: boolean;
+	lookup: boolean;
+	installed: boolean;
+	/** Some parsed word contains `aimailbox` although the call is not counted as a lookup. */
+	mentions: boolean;
+};
 
 function classifyCommand(command: string): CommandClass {
 	const read = readShell(command);
-	if (!read.readable)
-		return { readable: false, lookup: false, installed: false };
+	const mentioned = read.commands.some((words) =>
+		words.some((w) => w.includes("aimailbox")),
+	);
+	if (!read.readable) {
+		return {
+			readable: false,
+			lookup: false,
+			installed: false,
+			mentions: mentioned,
+		};
+	}
 	let lookup = false;
 	let installed = false;
 	for (const words of read.commands) {
@@ -237,7 +269,7 @@ function classifyCommand(command: string): CommandClass {
 			installed = true;
 		}
 	}
-	return { readable: true, lookup, installed };
+	return { readable: true, lookup, installed, mentions: mentioned && !lookup };
 }
 
 /** True when some simple command is `aimailbox lookup` (after leading NAME=value words). */
@@ -353,6 +385,7 @@ export function analyseSession(
 		skippedLines: 0,
 	};
 	let unreadable = 0;
+	let mentionedNotCounted = 0;
 	const claudePending = new Map<string, number>();
 	// Antigravity results carry no call id: each tool call queues one slot, each GENERIC line
 	// answers the oldest slot (a lookup's index in `facts.lookups`, or -1 for another call).
@@ -387,6 +420,7 @@ export function analyseSession(
 		for (const { id, command } of found.commands) {
 			const kind = classifyCommand(command);
 			if (!kind.readable) unreadable++;
+			if (kind.mentions) mentionedNotCounted++;
 			if (!kind.lookup) {
 				slots.push(-1);
 				continue;
@@ -451,7 +485,7 @@ export function analyseSession(
 			}
 		}
 	}
-	return { facts, unreadable };
+	return { facts, unreadable, mentionedNotCounted };
 }
 
 /** The facts of one session (see `analyseSession` for the count of unreadable calls). */
@@ -466,6 +500,9 @@ export function sessionFacts(
 // ---------------------------------------------------------------------------
 // Reports: counts, session identifiers and line numbers only
 // ---------------------------------------------------------------------------
+
+const OUTCOME_CAVEAT =
+	"(by result text, a heuristic: unrecognised results show as ran; agy is never classed denied)";
 
 const SAFE_TEXT = /^[A-Za-z0-9._-]{1,80}$/;
 
@@ -505,11 +542,13 @@ function describeGroup(label: string, rows: SyntheticRow[]): string[] {
 	let attempts = 0;
 	let skipped = 0;
 	let unreadable = 0;
+	let mentioned = 0;
 	for (const row of read) {
 		const analysis = row.analysis;
 		if (analysis === undefined) continue;
 		skipped += analysis.facts.skippedLines;
 		unreadable += analysis.unreadable;
+		mentioned += analysis.mentionedNotCounted;
 		for (const lookup of analysis.facts.lookups) {
 			attempts++;
 			if (lookup.outcome === "not-found") notFound++;
@@ -524,11 +563,12 @@ function describeGroup(label: string, rows: SyntheticRow[]): string[] {
 		`  sessions that passed --installed: ${rate(withVersion.length, read.length)}`,
 	);
 	out.push(
-		`  lookup attempts: ${attempts}, of which command not found ${notFound}, denied ${denied}`,
+		`  lookup attempts: ${attempts}, of which command not found ${notFound}, denied ${denied} ${OUTCOME_CAVEAT}`,
 	);
 	out.push(
 		`  transcript lines skipped ${skipped}, shell calls not readable ${unreadable}`,
 	);
+	out.push(`  calls mentioning aimailbox but not counted: ${mentioned}`);
 	return out;
 }
 
@@ -574,6 +614,8 @@ export function syntheticReport(
 	for (const [key, group] of [...pooled.entries()].sort()) {
 		out.push(...describeGroup(key, group.rows));
 	}
+	out.push("");
+	out.push(...describeGroup("totals, all sessions", rows));
 
 	out.push("");
 	for (const harness of ["agy", "claude"] as const) {
@@ -636,18 +678,23 @@ export function naturalReport(input: NaturalInput): string {
 	let lookups = 0;
 	let skipped = 0;
 	let unreadable = 0;
+	let mentioned = 0;
 	let withLookup = 0;
-	for (const { facts, unreadable: u } of input.sessions) {
+	for (const { facts, unreadable: u, mentionedNotCounted } of input.sessions) {
 		lookups += facts.lookups.length;
 		skipped += facts.skippedLines;
 		unreadable += u;
+		mentioned += mentionedNotCounted;
 		if (facts.lookups.length > 0) withLookup++;
 	}
 	out.push(`sessions with a lookup: ${withLookup}, lookups: ${lookups}`);
 	out.push(
 		`transcript lines skipped ${skipped}, shell calls not readable ${unreadable}`,
 	);
-	out.push("lookups (harness, session id, line numbers, outcomes):");
+	out.push(`calls mentioning aimailbox but not counted: ${mentioned}`);
+	out.push(
+		`lookups (harness, session id, line numbers, outcomes ${OUTCOME_CAVEAT}):`,
+	);
 	let any = false;
 	for (const { facts } of input.sessions) {
 		if (facts.lookups.length === 0) continue;

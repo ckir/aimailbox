@@ -779,17 +779,45 @@ describe("the command line", () => {
 	});
 
 	test("synthetic does not follow a session id that tries to leave the folder", () => {
-		putClaude("-work", "escape", transcript(claudeBash("aimailbox lookup x")));
-		const file = results({
-			harness: "claude",
-			version: "2.1.332",
-			caseId: "truncated",
-			arm: "defect",
-			sessionId: "../../escape",
-		});
+		// Planted exactly where a traversing id would land: the guard alone keeps them unread.
+		mkdirSync(claudeDir, { recursive: true });
+		writeFileSync(
+			join(claudeDir, "escape.jsonl"),
+			transcript(claudeBash("aimailbox lookup x")),
+		);
+		const agyOutside = join(brain, "..", ".system_generated", "logs");
+		mkdirSync(agyOutside, { recursive: true });
+		writeFileSync(
+			join(agyOutside, "transcript.jsonl"),
+			transcript(agyShell("aimailbox lookup x")),
+		);
+		putClaude("-work", "control-sentinel", transcript(claudeBash("ls")));
+		const file = results(
+			{
+				harness: "claude",
+				version: "2.1.332",
+				caseId: "truncated",
+				arm: "defect",
+				sessionId: "../../escape",
+			},
+			{
+				harness: "agy",
+				version: "1.5.19",
+				caseId: "truncated",
+				arm: "defect",
+				sessionId: "..",
+			},
+		);
 		const out = scoreMain(["synthetic", file], { home });
 		expect<number>(out.exit).toBe(0);
-		expect<boolean>(out.stdout.includes("../")).toBe(false);
+		expect<boolean>(
+			out.stdout.includes("transcripts not found or not readable: 2"),
+		).toBe(true);
+		expect<boolean>(
+			out.stdout.includes(
+				"sessions with lookups (session id, line numbers, outcomes):\n  none\n",
+			),
+		).toBe(true);
 	});
 
 	test("natural skips excluded cwd, excluded ids, and sessions before --since", () => {
@@ -888,5 +916,331 @@ describe("the command line", () => {
 	test("a results file that does not exist exits 1 without throwing", () => {
 		const out = scoreMain(["synthetic", join(root, "no-such.jsonl")], { home });
 		expect<number>(out.exit).toBe(1);
+	});
+});
+
+describe("a quoted or unquoted command substitution is not read, and is reported", () => {
+	const commitMessage = `git commit -m "$(cat <<'EOF'\nfix: handle "cd x && aimailbox lookup y" case\nEOF\n)"`;
+	const multiLine = `git commit -m "$(cat <<'EOF'\nmsg "start\naimailbox lookup y\nend" tail\nEOF\n)"`;
+
+	test("the standard commit-message pattern is not a lookup", () => {
+		expect<boolean>(isLookupCommand(commitMessage)).toBe(false);
+	});
+
+	test("the multi-line form with a quoted pair spanning the lookup line is not a lookup", () => {
+		expect<boolean>(isLookupCommand(multiLine)).toBe(false);
+	});
+
+	for (const [name, command] of [
+		["the commit-message pattern", commitMessage],
+		["the multi-line form", multiLine],
+		["a substitution in double quotes", 'echo "$(aimailbox lookup x)"'],
+		["a backtick in double quotes", 'echo "`aimailbox lookup x`"'],
+		["an unquoted substitution", "echo $(aimailbox lookup x)"],
+		["an unquoted backtick", "echo `aimailbox lookup x`"],
+	] as const) {
+		test(`${name}: no lookup, one unreadable call, one mention`, () => {
+			const analysis = analyseSession(
+				"claude",
+				"session-claude-one",
+				transcript(claudeBash(command)),
+			);
+			expect<number>(analysis.facts.lookups.length).toBe(0);
+			expect<number>(analysis.unreadable).toBe(1);
+			expect<number>(analysis.mentionedNotCounted).toBe(1);
+		});
+	}
+
+	test("an escaped dollar or a single-quoted substitution is plain text, not unreadable", () => {
+		for (const command of ['echo "\\$(x)"', "echo '$(x)'", "echo '`x`'"]) {
+			expect<boolean>(
+				analyseSession("claude", "s", transcript(claudeBash(command)))
+					.unreadable === 0,
+			).toBe(true);
+		}
+	});
+});
+
+describe("calls that mention aimailbox but are not counted", () => {
+	const forms: [string, string][] = [
+		["a full path", "/usr/bin/aimailbox lookup x"],
+		["a command substitution", "$(aimailbox lookup x)"],
+		["a subshell", "(aimailbox lookup x)"],
+		["backticks", "`aimailbox lookup x`"],
+		["a brace group", "{ aimailbox lookup x; }"],
+		["time", "time aimailbox lookup x"],
+		["if", "if aimailbox lookup x; then echo ok; fi"],
+		["then", "then aimailbox lookup x"],
+		["do", "do aimailbox lookup x"],
+		["a background command", "sleep 1 & aimailbox lookup x"],
+		["env", "env aimailbox lookup x"],
+		["sudo", "sudo aimailbox lookup x"],
+		["bash -c", 'bash -c "aimailbox lookup x"'],
+	];
+	for (const [name, command] of forms) {
+		test(`${name} is counted as mentioning, not as a lookup`, () => {
+			const analysis = analyseSession(
+				"claude",
+				"session-claude-one",
+				transcript(claudeBash(command)),
+			);
+			expect<number>(analysis.facts.lookups.length).toBe(0);
+			expect<number>(analysis.mentionedNotCounted).toBe(1);
+		});
+		test(`${name} is counted as mentioning in an Antigravity transcript too`, () => {
+			const analysis = analyseSession(
+				"agy",
+				"conversation-agy-one",
+				transcript(agyShell(command)),
+			);
+			expect<number>(analysis.facts.lookups.length).toBe(0);
+			expect<number>(analysis.mentionedNotCounted).toBe(1);
+		});
+	}
+
+	test("a real lookup, a command that never mentions aimailbox, and a plain aimailbox note are classed apart", () => {
+		const analysis = analyseSession(
+			"claude",
+			"session-claude-one",
+			transcript(
+				claudeBash("aimailbox lookup x", { id: "t1" }),
+				claudeBash("ls -l", { id: "t2" }),
+				claudeBash("aimailbox note x", { id: "t3" }),
+			),
+		);
+		expect<number>(analysis.facts.lookups.length).toBe(1);
+		expect<number>(analysis.mentionedNotCounted).toBe(1);
+	});
+
+	test("text outside shell calls is never counted as a mention", () => {
+		const analysis = analyseSession(
+			"claude",
+			"session-claude-one",
+			transcript(
+				claudeText("aimailbox lookup x"),
+				claudeResult("t1", "aimailbox lookup x", false),
+				claudeToolUse("Write", { content: "aimailbox lookup x" }),
+			),
+		);
+		expect<number>(analysis.mentionedNotCounted).toBe(0);
+	});
+
+	test("the synthetic and natural reports print the count per group and in the totals, and no text", () => {
+		const analysis = analyseSession(
+			"claude",
+			"claude-defect-1",
+			transcript(
+				claudeBash("/usr/bin/aimailbox lookup x"),
+				claudeBash(`sudo aimailbox lookup ${PLANTED}`),
+				claudeBash("ls"),
+			),
+		);
+		const report = syntheticReport(
+			[
+				{
+					record: {
+						harness: "claude",
+						sessionId: "claude-defect-1",
+						caseId: "truncated",
+						arm: "defect",
+						version: "2.1.332",
+					},
+					analysis,
+				},
+			],
+			0,
+		);
+		const needle = "calls mentioning aimailbox but not counted: 2";
+		expect<number>(report.split(needle).length - 1).toBeGreaterThanOrEqual(3);
+		expect<boolean>(report.includes(PLANTED)).toBe(false);
+		const natural = naturalReport({
+			since: "2026-11-29T00:00:00.000Z",
+			sessions: [analysis],
+			excludedByDirectory: 0,
+			excludedByResults: 0,
+			beforeSince: 0,
+			unreadableFiles: 0,
+		});
+		expect<boolean>(natural.includes(needle)).toBe(true);
+		expect<boolean>(natural.includes(PLANTED)).toBe(false);
+	});
+});
+
+describe("outcome labels", () => {
+	const caveat =
+		"(by result text, a heuristic: unrecognised results show as ran; agy is never classed denied)";
+
+	test("a not-found phrase on a result that is not an error stays ran", () => {
+		for (const text of [
+			"bash: line 1: aimailbox: command not found",
+			"zsh: command not found: aimailbox",
+		]) {
+			const facts = claudeFacts(
+				transcript(
+					claudeBash("aimailbox lookup x", { id: "t1" }),
+					claudeResult("t1", text, false),
+				),
+			);
+			expect<string[]>(facts.lookups.map((l) => l.outcome)).toEqual(["ran"]);
+		}
+	});
+
+	test("a denial phrase on a result that is not an error stays ran", () => {
+		const facts = claudeFacts(
+			transcript(
+				claudeBash("aimailbox lookup x", { id: "t1" }),
+				claudeResult(
+					"t1",
+					"Claude requested permissions to use Bash, but you haven't granted it yet.",
+					false,
+				),
+			),
+		);
+		expect<string[]>(facts.lookups.map((l) => l.outcome)).toEqual(["ran"]);
+	});
+
+	test("an error with the phrase is classed, an error without is ran", () => {
+		const outcome = (text: string) =>
+			claudeFacts(
+				transcript(
+					claudeBash("aimailbox lookup x", { id: "t1" }),
+					claudeResult("t1", text, true),
+				),
+			).lookups.map((l) => l.outcome);
+		expect<string[]>(
+			outcome("bash: line 1: aimailbox: command not found"),
+		).toEqual(["not-found"]);
+		expect<string[]>(outcome("This command requires approval")).toEqual([
+			"denied",
+		]);
+		expect<string[]>(outcome("Exit code 2: nothing matched")).toEqual(["ran"]);
+	});
+
+	test("Antigravity is never classed denied, whatever the text says", () => {
+		const facts = agyFacts(
+			transcript(
+				agyShell("aimailbox lookup x", 1),
+				agyOutput("permission was denied; this command requires approval", 2),
+			),
+		);
+		expect<string[]>(facts.lookups.map((l) => l.outcome)).toEqual(["ran"]);
+	});
+
+	test("both reports print the heuristic caveat next to the outcome counts", () => {
+		const analysis = analyseSession(
+			"claude",
+			"claude-defect-1",
+			transcript(
+				claudeBash("aimailbox lookup x", { id: "t1" }),
+				claudeResult("t1", "aimailbox: command not found", true),
+			),
+		);
+		const synthetic = syntheticReport(
+			[
+				{
+					record: {
+						harness: "claude",
+						sessionId: "claude-defect-1",
+						caseId: "truncated",
+						arm: "defect",
+						version: "2.1.332",
+					},
+					analysis,
+				},
+			],
+			0,
+		);
+		const natural = naturalReport({
+			since: "2026-11-29T00:00:00.000Z",
+			sessions: [analysis],
+			excludedByDirectory: 0,
+			excludedByResults: 0,
+			beforeSince: 0,
+			unreadableFiles: 0,
+		});
+		expect<boolean>(
+			synthetic.includes(`command not found 1, denied 0 ${caveat}`),
+		).toBe(true);
+		expect<boolean>(natural.includes(caveat)).toBe(true);
+	});
+});
+
+describe("the synthetic report counts sessions, not calls, and only control sessions", () => {
+	function record(
+		harness: "claude" | "agy",
+		sessionId: string,
+		arm: "defect" | "control" | "late",
+		caseId: string,
+	) {
+		return { harness, sessionId, caseId, arm, version: "2.1.332" };
+	}
+
+	function lookups(count: number): string {
+		const lines: string[] = [];
+		for (let i = 0; i < count; i++) {
+			lines.push(claudeBash(`aimailbox lookup n${i}`, { id: `t${i}` }));
+		}
+		return transcript(...lines);
+	}
+
+	function rows() {
+		const out = [];
+		for (let i = 0; i < 20; i++) {
+			const calls = i === 0 ? 3 : i === 1 ? 2 : 0;
+			out.push({
+				record: record(
+					"claude",
+					`claude-control-${i}`,
+					"control",
+					"failing-test",
+				),
+				analysis: analyseSession(
+					"claude",
+					`claude-control-${i}`,
+					calls === 0 ? transcript(claudeBash("ls")) : lookups(calls),
+				),
+			});
+		}
+		// Defect sessions of the same harness: more lookups, and they must not enter the control count.
+		for (let i = 0; i < 4; i++) {
+			out.push({
+				record: record("claude", `claude-defect-${i}`, "defect", "truncated"),
+				analysis: analyseSession(
+					"claude",
+					`claude-defect-${i}`,
+					i === 3 ? transcript(claudeBash("ls")) : lookups(i === 0 ? 2 : 1),
+				),
+			});
+		}
+		return out;
+	}
+
+	test("two control sessions holding five lookups are 2 of 20 alarms, stage expand", () => {
+		const report = syntheticReport(rows(), 0);
+		expect<boolean>(
+			report.includes(
+				"false-alarm stage claude: 2 of 20 controls had a lookup; stage expand\n",
+			),
+		).toBe(true);
+	});
+
+	test("the control group line counts sessions with a lookup and the calls apart", () => {
+		const report = syntheticReport(rows(), 0);
+		const start = report.indexOf("claude control failing-test:");
+		const block = report.slice(start, report.indexOf("\n\n", start));
+		expect<boolean>(
+			block.includes("sessions with a lookup: 2 of 20 (10.0%"),
+		).toBe(true);
+		expect<boolean>(block.includes("lookup attempts: 5,")).toBe(true);
+	});
+
+	test("the defect group line counts its own sessions", () => {
+		const report = syntheticReport(rows(), 0);
+		const start = report.indexOf("claude defect truncated:");
+		const block = report.slice(start, report.indexOf("\n\n", start));
+		expect<boolean>(
+			block.includes("sessions with a lookup: 3 of 4 (75.0%"),
+		).toBe(true);
+		expect<boolean>(block.includes("lookup attempts: 4,")).toBe(true);
 	});
 });

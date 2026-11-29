@@ -172,6 +172,8 @@ export const AGY_RESUME_ARGS = [
 ] as const;
 ```
 
+The result wording of a denied call and of command-not-found was NOT observed in a transcript; the scorer's labels are heuristics.
+
 ## F11 The quota or login stop signature: NOT OBSERVED
 
 Not provoked. A login failure in `agy` prints "Authentication required" and a URL and, in a print run without standard input closed, can wait for
