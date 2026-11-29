@@ -46,6 +46,12 @@ export type SandboxOptions = {
 	keyringDir?: string;
 	/** This bwrap start's own working directory under <scratch>/work, the only writable work bind. */
 	workDir: string;
+	/**
+	 * The owner's uid and gid, passed as `--uid`/`--gid` (capstone AB-1, facts F9 addendum): inside
+	 * pasta's namespace bwrap would otherwise run the command as uid 0.
+	 */
+	uid: number;
+	gid: number;
 };
 
 /** Where the harnesses' scratch state lives under the scratch root. */
@@ -136,6 +142,13 @@ function checkedPath(label: string, path: string): string {
 	return normalize(path).replace(/\/+$/, "") || "/";
 }
 
+function checkedId(label: string, value: number): string {
+	if (!Number.isSafeInteger(value) || value < 0) {
+		throw new Error(`${label} must be a non-negative integer`);
+	}
+	return String(value);
+}
+
 function checkedMount(label: string, path: string, home: string): string {
 	const p = checkedPath(label, path);
 	const problem = spellingProblem(p, home);
@@ -194,6 +207,8 @@ function sandboxOps(options: SandboxOptions): Op[] {
 	}
 	const paths = scratchPaths(scratch);
 	const workDir = checkedMount("work directory", options.workDir, home);
+	const uid = checkedId("uid", options.uid);
+	const gid = checkedId("gid", options.gid);
 	if (!within(workDir, paths.work) || workDir === paths.work) {
 		throw new Error(`work directory must lie under ${paths.work}`);
 	}
@@ -261,6 +276,10 @@ function sandboxOps(options: SandboxOptions): Op[] {
 		{ args: ["--dev", "/dev"] },
 		{ args: ["--unshare-all"] },
 		{ args: ["--share-net"] },
+		// Capstone AB-1, MEASURED 2026-11-29: under pasta, bwrap without these ran the command as
+		// uid 0 (root); with them as the owner, as under plain bwrap, where F9 was measured.
+		{ args: ["--uid", uid] },
+		{ args: ["--gid", gid] },
 	);
 	return ops;
 }

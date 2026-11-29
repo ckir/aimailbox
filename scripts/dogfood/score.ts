@@ -356,6 +356,8 @@ function shellCommands(
 		}
 		return { commands, bad };
 	}
+	// facts F10: an agy shell call is a PLANNER_RESPONSE line's tool_calls entry (capstone BS-2)
+	if (line.type !== "PLANNER_RESPONSE") return { commands, bad };
 	const calls = line.tool_calls;
 	if (!Array.isArray(calls)) return { commands, bad };
 	for (const call of calls) {
@@ -458,7 +460,10 @@ export function analyseSession(
 				}
 			}
 		} else {
-			if (Array.isArray(parsed.tool_calls)) {
+			if (
+				parsed.type === "PLANNER_RESPONSE" &&
+				Array.isArray(parsed.tool_calls)
+			) {
 				// One slot per tool call, in order; run_command calls take the slots computed above.
 				let next = 0;
 				for (const call of parsed.tool_calls) {
@@ -674,7 +679,7 @@ export function naturalReport(input: NaturalInput): string {
 	out.push(`since ${input.since}`);
 	out.push(`sessions scored: ${input.sessions.length}`);
 	out.push(
-		`sessions skipped: ${input.excludedByDirectory} under the excluded directory, ${input.excludedByResults} listed in the results file, ${input.beforeSince} not touched since the start time`,
+		`sessions skipped: ${input.excludedByDirectory} under the excluded directories, ${input.excludedByResults} listed in the results file, ${input.beforeSince} not touched since the start time`,
 	);
 	out.push(`transcript files not read: ${input.unreadableFiles}`);
 	let lookups = 0;
@@ -716,25 +721,36 @@ export type CliOptions = { home: string; claudeConfigDir?: string };
 
 const USAGE =
 	"usage: bun run scripts/dogfood/score.ts synthetic <results.jsonl> [--claude-dir <dir>] [--agy-brain <dir>]\n" +
-	"       bun run scripts/dogfood/score.ts natural --since <ISO time> --exclude-root <dir> --results <results.jsonl> [--claude-dir <dir>] [--agy-brain <dir>]\n";
+	"       bun run scripts/dogfood/score.ts natural --since <ISO time> --exclude-root <dir> [--exclude-root <dir> ...] --results <results.jsonl> [--claude-dir <dir>] [--agy-brain <dir>]\n";
 
 function usageError(): CliResult {
 	return { exit: 2, stdout: "", stderr: USAGE };
 }
 
+/**
+ * `--name value` pairs. A flag in `repeatable` may be given more than once (its values collect in
+ * `many`); any other flag given twice is a usage error (capstone PP-2: only --exclude-root repeats).
+ */
 function parseFlags(
 	args: string[],
 	allowed: string[],
-): Map<string, string> | undefined {
-	const flags = new Map<string, string>();
+	repeatable: readonly string[] = [],
+): { one: Map<string, string>; many: Map<string, string[]> } | undefined {
+	const one = new Map<string, string>();
+	const many = new Map<string, string[]>();
 	for (let i = 0; i < args.length; i += 2) {
 		const name = args[i];
 		const value = args[i + 1];
 		if (name === undefined || value === undefined) return undefined;
-		if (!allowed.includes(name) || flags.has(name)) return undefined;
-		flags.set(name, value);
+		if (!allowed.includes(name)) return undefined;
+		if (repeatable.includes(name)) {
+			many.set(name, [...(many.get(name) ?? []), value]);
+			continue;
+		}
+		if (one.has(name)) return undefined;
+		one.set(name, value);
 	}
-	return flags;
+	return { one, many };
 }
 
 function readRecords(file: string): {
@@ -888,8 +904,9 @@ function isUnder(root: string, path: string): boolean {
 function runSynthetic(args: string[], options: CliOptions): CliResult {
 	const file = args[0];
 	if (file === undefined) return usageError();
-	const flags = parseFlags(args.slice(1), ["--claude-dir", "--agy-brain"]);
-	if (flags === undefined) return usageError();
+	const parsed = parseFlags(args.slice(1), ["--claude-dir", "--agy-brain"]);
+	if (parsed === undefined) return usageError();
+	const flags = parsed.one;
 	let loaded: ReturnType<typeof readRecords>;
 	try {
 		loaded = readRecords(file);
@@ -929,20 +946,20 @@ function runSynthetic(args: string[], options: CliOptions): CliResult {
 }
 
 function runNatural(args: string[], options: CliOptions): CliResult {
-	const flags = parseFlags(args, [
-		"--since",
-		"--exclude-root",
-		"--results",
-		"--claude-dir",
-		"--agy-brain",
-	]);
-	if (flags === undefined) return usageError();
+	const parsed = parseFlags(
+		args,
+		["--since", "--exclude-root", "--results", "--claude-dir", "--agy-brain"],
+		["--exclude-root"],
+	);
+	if (parsed === undefined) return usageError();
+	const flags = parsed.one;
 	const since = flags.get("--since");
-	const excludeRoot = flags.get("--exclude-root");
+	// design 7: outside this repository AND outside the synthetic root, so it may repeat
+	const excludeRoots = parsed.many.get("--exclude-root") ?? [];
 	const resultsFile = flags.get("--results");
 	if (
 		since === undefined ||
-		excludeRoot === undefined ||
+		excludeRoots.length === 0 ||
 		resultsFile === undefined
 	) {
 		return usageError();
@@ -1002,7 +1019,7 @@ function runNatural(args: string[], options: CliOptions): CliResult {
 			text,
 		);
 		const cwd = analysis.facts.cwd;
-		if (cwd !== undefined && isUnder(excludeRoot, cwd)) {
+		if (cwd !== undefined && excludeRoots.some((root) => isUnder(root, cwd))) {
 			excludedByDirectory++;
 			continue;
 		}

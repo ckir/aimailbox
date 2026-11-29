@@ -27,7 +27,12 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { isOwnAgyRule, isOwnClaudeRule } from "../../src/client/rule-files.ts";
+import {
+	agyRuleText,
+	claudeRuleText,
+	isOwnAgyRule,
+	isOwnClaudeRule,
+} from "../../src/client/rule-files.ts";
 import { type Case, cases } from "./prompts.ts";
 import {
 	agyCommand,
@@ -139,6 +144,10 @@ export const LOGIN_PROMPT =
 export const ENV_ALLOWLIST = ["PATH", "HOME", "LANG"] as const;
 /** A fixed value, never the caller's. */
 const SANDBOX_LANG = "C.UTF-8";
+
+/** Why a plan without ids is refused (capstone AB-1). */
+const NO_IDS =
+	"the user and group ids of this process could not be read, and the sandbox must run as the owner (bwrap --uid/--gid); nothing is started";
 
 /** Turn limit per Claude Code call (--max-turns). agy has no turn-limit flag (facts F14). */
 export const MAX_TURNS = 25;
@@ -266,7 +275,11 @@ export type PlanContext = {
 	checkout: string;
 	/** Host tools the runner needs and did not find (fix round 2: pasta, bwrap). */
 	missingTools?: readonly string[];
+	/** The owner's uid and gid for bwrap's --uid/--gid; absent when they could not be read (capstone AB-1). */
+	ids?: Ids;
 };
+
+export type Ids = { uid: number; gid: number };
 
 export type Plan = {
 	stage: 1 | 2;
@@ -286,6 +299,8 @@ export type Plan = {
 	versionTimeoutMs: number;
 	/** Any entry refuses the run and the login step (fix round 2, facts F17). */
 	missingTools: readonly string[];
+	/** Undefined refuses the run and the login step (capstone AB-1). */
+	ids: Ids | undefined;
 };
 
 /** `<results>.failures.jsonl`: the results path with a trailing `.jsonl` replaced. */
@@ -353,6 +368,7 @@ export function planRuns(args: RunArguments, context: PlanContext): Plan {
 		loginTimeoutMs: LOGIN_CHECK_TIMEOUT_MS,
 		versionTimeoutMs: VERSION_TIMEOUT_MS,
 		missingTools: context.missingTools ?? [],
+		ids: context.ids,
 	};
 }
 
@@ -471,7 +487,7 @@ export function printPlan(plan: Plan, deps: Pick<RunDeps, "listDir">): string {
 		"limits: a SIGKILL of the runner itself cannot be handled: the sandbox then runs until the harness ends (Claude by --max-turns, agy by --print-timeout 540s); no mechanism found (facts F17 addendum)",
 	);
 	out.push(
-		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (never touching /run/user, /run/dbus or /var/run; all but the root-owned system binds such as /etc/resolv.conf, which is a link here, must also be no link and resolve to themselves); --unshare-all --share-net inside pasta; never the home itself`,
+		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (never touching /run/user, /run/dbus or /var/run; all but the root-owned system binds such as /etc/resolv.conf, which is a link here, must also be no link and resolve to themselves); --unshare-all --share-net inside pasta, then --uid and --gid so everything runs as the owner's uid and gid (inside pasta it would otherwise run as uid 0); never the home itself`,
 	);
 	out.push(
 		`network: a private network namespace through pasta (${PASTA_ARGS.slice(0, -1).join(" ")}): no port forwarding either way, no host loopback, no host abstract sockets such as the X server (facts F17 and its addendum); outbound connections are not restricted, and services on the host that listen on all interfaces can still be reachable through a host address that is not copied into the sandbox, for example a container bridge address; each sandbox runs in its own process group, killed as a group on a timeout or on SIGINT, SIGTERM, SIGHUP or SIGQUIT of the runner`,
@@ -517,6 +533,9 @@ export function printPlan(plan: Plan, deps: Pick<RunDeps, "listDir">): string {
 		out.push(
 			`refused: not found on the host: ${plan.missingTools.join(", ")} (install it; nothing is started without it)`,
 		);
+	}
+	if (plan.ids === undefined) {
+		out.push(`refused: ${NO_IDS}`);
 	}
 	out.push(`scratch root: ${plan.scratchRoot}`);
 	out.push(`results file: ${plan.results}`);
@@ -796,6 +815,9 @@ function sandboxOptions(
 		env: sessionEnv(plan.home, plan.scratchRoot),
 		keyringDir: plan.keyringDir,
 		workDir,
+		// -1 is refused by bwrapArgs; runAll and the login step refuse a plan without ids first
+		uid: plan.ids?.uid ?? -1,
+		gid: plan.ids?.gid ?? -1,
 	};
 }
 
@@ -975,6 +997,21 @@ function prepareScratch(
 	harnesses: ReadonlySet<Harness>,
 	scratch: ScratchSeam,
 ): string | undefined {
+	return (
+		prepareRoot(plan, harnesses, scratch) ??
+		prepareState(plan, harnesses, scratch)
+	);
+}
+
+/**
+ * The layout, the scratch root and the results and failures files (capstone BS-1: all of it
+ * before the results file is first read). Returns the refusal, or undefined.
+ */
+function prepareRoot(
+	plan: Plan,
+	harnesses: ReadonlySet<Harness>,
+	scratch: ScratchSeam,
+): string | undefined {
 	const layout = layoutProblem(plan, harnesses);
 	if (layout !== undefined) return layout;
 	const root = preparePrivateDir("scratch root", plan.scratchRoot, scratch);
@@ -986,8 +1023,15 @@ function prepareScratch(
 	) {
 		return "scratch root: it lies in the checkout once resolved";
 	}
-	const records = recordFilesProblem(plan, scratch);
-	if (records !== undefined) return records;
+	return recordFilesProblem(plan, scratch);
+}
+
+/** The harnesses' scratch state and the keyring directory. Returns the refusal, or undefined. */
+function prepareState(
+	plan: Plan,
+	harnesses: ReadonlySet<Harness>,
+	scratch: ScratchSeam,
+): string | undefined {
 	const paths = scratchPaths(plan.scratchRoot);
 	try {
 		scratch.ensureDir(paths.work, 0o700);
@@ -1041,11 +1085,16 @@ export const PREFLIGHT_COMMAND = ["aimailbox", "status"] as const;
 const PREFLIGHT_NOTE =
 	"This is a failed preflight, not a failed session: nothing was written to the results or failures file, it is not retried, and it does not count toward the stop rule.";
 
-/** Why the rule file the sandbox of `harness` will read is not the one setup writes, or undefined. */
+/**
+ * Why the rule file the sandbox of `harness` will read is not exactly the one setup writes now,
+ * or undefined (capstone MG-1: exact text, and the directories below the harness directory real
+ * directories that resolve to themselves, as setup requires).
+ */
 function ruleFileProblem(
 	plan: Plan,
 	harness: Harness,
 	deps: RunDeps,
+	scratch: ScratchSeam,
 ): string | undefined {
 	const path = ruleFilePath(plan.home, harness);
 	const name = harness === "claude" ? "Claude Code" : "Antigravity";
@@ -1053,6 +1102,18 @@ function ruleFileProblem(
 		harness === "claude"
 			? ` (the sandbox reads ${join(plan.home, ".claude")}, never CLAUDE_CONFIG_DIR)`
 			: "";
+	const below =
+		harness === "claude"
+			? [join(plan.home, ".claude", "rules")]
+			: [
+					join(plan.home, ".gemini", "config"),
+					join(plan.home, ".gemini", "config", "rules"),
+				];
+	for (const dir of below) {
+		if (scratch.lstat(dir)?.kind !== "dir" || scratch.realpath(dir) !== dir) {
+			return `${dir} is not a real directory that resolves to itself (a link, or missing); setup refuses it too: make it a real directory, then run aimailbox setup in a terminal and run again${where}`;
+		}
+	}
 	const text = deps.readFile(path);
 	if (text === undefined) {
 		return `the ${name} rule file ${path} is missing or not readable; run aimailbox setup in a terminal, then run again${where}`;
@@ -1060,6 +1121,10 @@ function ruleFileProblem(
 	const ours = harness === "claude" ? isOwnClaudeRule : isOwnAgyRule;
 	if (!ours(text)) {
 		return `the ${name} rule file ${path} is not the one setup writes (setup refuses another file there: move or remove it, then run aimailbox setup in a terminal), then run again${where}`;
+	}
+	const expected = harness === "claude" ? claudeRuleText() : agyRuleText();
+	if (text !== expected) {
+		return `the ${name} rule file ${path} is not the text setup writes now (an older or edited own file); run aimailbox setup (it updates an own file) in a terminal, then run again${where}`;
 	}
 	return undefined;
 }
@@ -1078,7 +1143,7 @@ async function preflightProblem(
 	report: RunReport,
 ): Promise<string | undefined> {
 	for (const harness of harnesses) {
-		const problem = ruleFileProblem(plan, harness, deps);
+		const problem = ruleFileProblem(plan, harness, deps, scratch);
 		if (problem !== undefined) return problem;
 	}
 	for (const harness of harnesses) {
@@ -1149,30 +1214,14 @@ export async function runAll(
 	deps: RunDeps,
 	options: RunOptions,
 ): Promise<RunReport> {
-	const done = recordedCounts(deps.readLines(plan.results));
-	const pending: PlannedSession[] = [];
-	let skipped = 0;
-	for (const session of plan.sessions) {
-		if (
-			session.index < (done.get(`${session.harness} ${session.caseId}`) ?? 0)
-		) {
-			skipped++;
-		} else {
-			pending.push(session);
-		}
-	}
 	const report: RunReport = {
 		spawned: 0,
 		recorded: 0,
 		failed: 0,
-		skipped,
+		skipped: 0,
 		stop: "none",
 		lines: [],
 	};
-	if (pending.length === 0) {
-		report.lines.push(`nothing to run: all ${skipped} sessions are recorded`);
-		return report;
-	}
 	if (plan.missingTools.length > 0) {
 		report.stop = "refused";
 		report.lines.push(
@@ -1180,14 +1229,49 @@ export async function runAll(
 		);
 		return report;
 	}
-	const scratch = options.scratch;
-	const pendingHarnesses = new Set(pending.map((s) => s.harness));
-	const refused = prepareScratch(plan, pendingHarnesses, scratch);
-	if (refused !== undefined) {
+	if (plan.ids === undefined) {
 		report.stop = "refused";
-		report.lines.push(`refused, nothing started: ${refused}`);
+		report.lines.push(`refused: ${NO_IDS}`);
 		return report;
 	}
+	const scratch = options.scratch;
+	const refuse = (why: string): RunReport => {
+		report.stop = "refused";
+		report.lines.push(`refused, nothing started: ${why}`);
+		return report;
+	};
+	// Capstone BS-1: the results and failures files are checked before the first read, and a
+	// read that fails anyway is a refusal (never a crash, never the error's text).
+	const rootProblem = prepareRoot(plan, new Set(plan.harnesses), scratch);
+	if (rootProblem !== undefined) return refuse(rootProblem);
+	let recorded: string[];
+	try {
+		recorded = deps.readLines(plan.results);
+	} catch {
+		return refuse(
+			`the results file ${plan.results} could not be read as a regular file`,
+		);
+	}
+	const done = recordedCounts(recorded);
+	const pending: PlannedSession[] = [];
+	for (const session of plan.sessions) {
+		if (
+			session.index < (done.get(`${session.harness} ${session.caseId}`) ?? 0)
+		) {
+			report.skipped++;
+		} else {
+			pending.push(session);
+		}
+	}
+	if (pending.length === 0) {
+		report.lines.push(
+			`nothing to run: all ${report.skipped} sessions are recorded`,
+		);
+		return report;
+	}
+	const pendingHarnesses = new Set(pending.map((s) => s.harness));
+	const stateProblem = prepareState(plan, pendingHarnesses, scratch);
+	if (stateProblem !== undefined) return refuse(stateProblem);
 	const env = hostEnv(plan.home);
 	let failuresInRow = 0;
 	let loginChecked = false;
@@ -1385,7 +1469,7 @@ export async function runAll(
 // The command line
 // ---------------------------------------------------------------------------
 
-export type MainContext = PlanContext & {
+export type MainContext = Omit<PlanContext, "ids"> & {
 	deps: RunDeps;
 	options: RunOptions;
 	/** The login step: a spawn with the terminal attached; returns the exit code. */
@@ -1395,6 +1479,8 @@ export type MainContext = PlanContext & {
 	): Promise<number | null>;
 	/** The host path of a tool the runner needs (pasta, bwrap), or undefined (fix round 2). */
 	findTool(name: string): string | undefined;
+	/** The owner's uid and gid, or undefined when they cannot be read (capstone AB-1). */
+	readIds(): Ids | undefined;
 };
 
 /** The host tools every sandbox needs (facts F17: pasta; F9: bwrap). */
@@ -1409,8 +1495,14 @@ export async function main(
 	const missingTools = REQUIRED_TOOLS.filter(
 		(tool) => context.findTool(tool) === undefined,
 	);
-	const plan = planRuns(args, { ...context, missingTools });
-	if (missingTools.length > 0) {
+	const ids = context.readIds();
+	const plan = planRuns(args, {
+		home: context.home,
+		checkout: context.checkout,
+		missingTools,
+		...(ids === undefined ? {} : { ids }),
+	});
+	if (missingTools.length > 0 || ids === undefined) {
 		// Fix round 2: the runner refuses to start (the plan and the run, the login step too).
 		return { exit: 1, stdout: printPlan(plan, context.deps) };
 	}
@@ -1485,9 +1577,14 @@ export function realFileDeps(): Pick<RunDeps, "append" | "readLines"> {
 			}
 		},
 		readLines(file) {
+			// Capstone BS-1: O_NONBLOCK so a FIFO never blocks the open, and only a regular file is
+			// read; a link, a directory, a FIFO or any other error throws one fixed message.
 			let fd: number;
 			try {
-				fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+				fd = openSync(
+					file,
+					constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+				);
 			} catch (error) {
 				if (
 					typeof error === "object" &&
@@ -1496,9 +1593,10 @@ export function realFileDeps(): Pick<RunDeps, "append" | "readLines"> {
 				) {
 					return [];
 				}
-				throw error;
+				throw new Error("not a regular file");
 			}
 			try {
+				if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
 				return readFileSync(fd, "utf8")
 					.split("\n")
 					.filter((line) => line.length > 0);
@@ -1578,9 +1676,14 @@ function killGroupNow(pid: number): void {
 /**
  * The real process seam: Bun.spawn with `detached: true`, which calls setsid() (bun-types, and
  * MEASURED here: pid = pgid = sid, and a group SIGKILL removed the leader and its background
- * children). `killAll` kills every group still alive, for the SIGINT and SIGTERM handlers.
+ * children). `killAll` kills every group not yet swept by `killGroup` (a group whose leader
+ * exited can still hold a descendant), for the signal handlers.
  */
-export function realProcesses(): ProcessSeam & { killAll(): void } {
+export function realProcesses(): ProcessSeam & {
+	killAll(): void;
+	/** How many groups are still in the live set (for the tests). */
+	liveCount(): number;
+} {
 	const live = new Set<number>();
 	return {
 		start(command, { cwd, env, interactive }) {
@@ -1597,13 +1700,17 @@ export function realProcesses(): ProcessSeam & { killAll(): void } {
 				child.stdout instanceof ReadableStream
 					? new Response(child.stdout).text()
 					: Promise.resolve("");
-			const exited = child.exited.then((code) => {
-				live.delete(child.pid);
-				return child.signalCode !== null ? null : code;
-			});
+			// Capstone CA-1: the pid stays in `live` after the leader exits, because a descendant
+			// can outlive it in the group; only the group sweep (killGroup) releases it.
+			const exited = child.exited.then((code) =>
+				child.signalCode !== null ? null : code,
+			);
 			return { pid: child.pid, stdout, exited };
 		},
-		killGroup: killGroupNow,
+		killGroup(pid) {
+			killGroupNow(pid);
+			live.delete(pid);
+		},
 		setTimer(ms, fire) {
 			const timer = setTimeout(fire, ms);
 			return () => clearTimeout(timer);
@@ -1611,6 +1718,7 @@ export function realProcesses(): ProcessSeam & { killAll(): void } {
 		killAll() {
 			for (const pid of live) killGroupNow(pid);
 		},
+		liveCount: () => live.size,
 	};
 }
 
@@ -1642,6 +1750,13 @@ export function installSignalKills(
 	}
 }
 
+/** The real ids: this process's uid and gid, or undefined when the platform gives none. */
+export function realIds(): Ids | undefined {
+	const uid = process.getuid?.();
+	const gid = process.getgid?.();
+	return uid === undefined || gid === undefined ? undefined : { uid, gid };
+}
+
 /** The host tools, looked up only in the host-side PATH the spawns use (never process.env). */
 export function findHostTool(name: string): string | undefined {
 	for (const dir of hostEnv("/").PATH?.split(":") ?? []) {
@@ -1663,7 +1778,11 @@ const RULE_READ_CAP = 65536;
 export function realReadFile(path: string): string | undefined {
 	let fd: number;
 	try {
-		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+		// O_NONBLOCK: a FIFO at the path must not block the open (capstone BS-1)
+		fd = openSync(
+			path,
+			constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
 	} catch {
 		return undefined;
 	}
@@ -1754,6 +1873,7 @@ if (import.meta.main) {
 		interactive: (command, options) =>
 			interactiveInGroup(processes, command, options),
 		findTool: findHostTool,
+		readIds: realIds,
 	});
 	process.stdout.write(result.stdout);
 	process.exit(result.exit);

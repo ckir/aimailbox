@@ -35,6 +35,8 @@ function options(
 		env: { PATH: "/usr/bin:/bin", HOME, LANG: "C.UTF-8" },
 		keyringDir: KEYRING,
 		workDir: `${scratch}/work/claude-grid-table-0-1`,
+		uid: 1001,
+		gid: 1002,
 		...extra,
 	};
 }
@@ -106,6 +108,8 @@ const ARITY: Readonly<Record<string, number>> = {
 	"--dev": 1,
 	"--unshare-all": 0,
 	"--share-net": 0,
+	"--uid": 1,
+	"--gid": 1,
 	"--die-with-parent": 0,
 };
 
@@ -257,6 +261,27 @@ describe("bwrapArgs, both harnesses", () => {
 				command.indexOf("--share-net") > command.indexOf("--unshare-all"),
 			).toBe(true);
 			expect<number>(command.filter((a) => a === "pasta").length).toBe(1);
+		});
+
+		test(`${harness}: bwrap runs the command as the owner's uid and gid, given right after --unshare-all --share-net (capstone AB-1)`, () => {
+			const list = ops(bwrapArgs(options(harness)));
+			const flags = list.map((op) => op.flag);
+			const at = flags.indexOf("--unshare-all");
+			expect<unknown>(list.slice(at)).toEqual([
+				{ flag: "--unshare-all", values: [] },
+				{ flag: "--share-net", values: [] },
+				{ flag: "--uid", values: ["1001"] },
+				{ flag: "--gid", values: ["1002"] },
+			]);
+			expect<number>(flags.filter((f) => f === "--uid").length).toBe(1);
+			expect<number>(flags.filter((f) => f === "--gid").length).toBe(1);
+		});
+
+		test(`${harness}: a uid or gid that is not a non-negative integer is refused`, () => {
+			for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+				expect(() => bwrapArgs(options(harness, { uid: bad }))).toThrow("uid");
+				expect(() => bwrapArgs(options(harness, { gid: bad }))).toThrow("gid");
+			}
 		});
 
 		test(`${harness}: pasta forwards no ports either way and does not map the gateway to the host loopback (facts F17 addendum)`, () => {

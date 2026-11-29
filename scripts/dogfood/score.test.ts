@@ -461,6 +461,49 @@ describe("sessionFacts, Claude Code transcripts", () => {
 });
 
 describe("sessionFacts, Antigravity transcripts", () => {
+	test("tool_calls count only on a PLANNER_RESPONSE line (facts F10; capstone BS-2)", () => {
+		const shell = JSON.parse(
+			agyShell("aimailbox lookup gridfmt --installed 2"),
+		) as Record<string, unknown>;
+		const lines = ["GENERIC", "USER_INPUT", undefined].map((type) => {
+			const { type: _type, ...rest } = shell;
+			return JSON.stringify(type === undefined ? rest : { ...rest, type });
+		});
+		const facts = agyFacts(transcript(...lines));
+		expect<number>(facts.lookups.length).toBe(0);
+		expect<boolean>(facts.passedVersion).toBe(false);
+		const analysis = analyseSession(
+			"agy",
+			"conversation-agy-one",
+			transcript(...lines),
+		);
+		expect<number>(analysis.unreadable).toBe(0);
+		// the same call on a PLANNER_RESPONSE line counts
+		expect<number>(
+			agyFacts(transcript(agyShell("aimailbox lookup gridfmt"))).lookups.length,
+		).toBe(1);
+	});
+
+	test("tool_calls on a line that is not a PLANNER_RESPONSE take no result slot, so the real call gets its result", () => {
+		const stray = JSON.stringify({
+			type: "USER_INPUT",
+			source: "USER",
+			status: "DONE",
+			step_index: 1,
+			created_at: "2026-11-29T10:00:00.000Z",
+			tool_calls: [{ name: "run_command", args: { CommandLine: "ls" } }],
+		});
+		const facts = agyFacts(
+			transcript(
+				stray,
+				agyShell("aimailbox lookup gridfmt", 2),
+				agyOutput("aimailbox: command not found", 3),
+			),
+		);
+		expect<number>(facts.lookups.length).toBe(1);
+		expect<string | undefined>(facts.lookups[0]?.outcome).toBe("not-found");
+	});
+
 	test("a run_command lookup counts with its line number and has no cwd", () => {
 		const facts = agyFacts(
 			transcript(agyText("thinking"), agyShell("aimailbox lookup gridfmt")),
@@ -887,6 +930,37 @@ describe("the command line", () => {
 		expect<boolean>(out.stdout.includes("claude-natural-sibling")).toBe(true);
 	});
 
+	test("--exclude-root may repeat: a session under any of the roots is excluded (capstone PP-2)", () => {
+		const recent = new Date("2026-11-29T12:00:00.000Z");
+		const checkout = join(root, "checkout");
+		const lookup = (cwd: string) =>
+			transcript(claudeBash("aimailbox lookup x", { cwd }));
+		putClaude("-a", "claude-natural-keep", lookup("/work/ordinary"), recent);
+		putClaude("-b", "claude-natural-scratch", lookup(`${scratch}/w1`), recent);
+		putClaude("-c", "claude-natural-repo", lookup(`${checkout}/src`), recent);
+		const out = scoreMain(
+			[
+				"natural",
+				"--since",
+				"2026-11-29T00:00:00Z",
+				"--exclude-root",
+				scratch,
+				"--exclude-root",
+				checkout,
+				"--results",
+				results({ harness: "claude", sessionId: "unrelated" }),
+			],
+			{ home },
+		);
+		expect<number>(out.exit).toBe(0);
+		expect<boolean>(out.stdout.includes("claude-natural-keep")).toBe(true);
+		expect<boolean>(out.stdout.includes("claude-natural-scratch")).toBe(false);
+		expect<boolean>(out.stdout.includes("claude-natural-repo")).toBe(false);
+		expect<boolean>(
+			out.stdout.includes("2 under the excluded directories"),
+		).toBe(true);
+	});
+
 	test("bad arguments exit 2 with a usage line on stderr", () => {
 		for (const argv of [
 			[],
@@ -906,6 +980,32 @@ describe("the command line", () => {
 				"--results",
 				"/y",
 			],
+			[
+				"natural",
+				"--since",
+				"2026-11-29T00:00:00Z",
+				"--exclude-root",
+				"/x",
+				"--results",
+				"/y",
+				"--results",
+				"/z",
+			],
+			[
+				"natural",
+				"--since",
+				"2026-11-29T00:00:00Z",
+				"--exclude-root",
+				"/x",
+				"--results",
+				"/y",
+				"--claude-dir",
+				"/a",
+				"--claude-dir",
+				"/b",
+			],
+			["synthetic", "a", "--claude-dir", "/a", "--claude-dir", "/b"],
+			["synthetic", "a", "--exclude-root", "/x"],
 		]) {
 			const out = scoreMain(argv, { home });
 			expect<number>(out.exit).toBe(2);

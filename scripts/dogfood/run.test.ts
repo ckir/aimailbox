@@ -21,7 +21,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { agyRuleText, claudeRuleText } from "../../src/client/rule-files.ts";
+import {
+	agyRuleText,
+	claudeRuleText,
+	RULE_MARKER,
+} from "../../src/client/rule-files.ts";
 import { cases } from "./prompts.ts";
 import {
 	ENV_ALLOWLIST,
@@ -40,6 +44,7 @@ import {
 	type RunDeps,
 	type RunOptions,
 	realFileDeps,
+	realIds,
 	realListDir,
 	realProcesses,
 	realReadFile,
@@ -56,6 +61,7 @@ const FAILURES = `${ROOT}/results.failures.jsonl`;
 const CONTEXT: PlanContext = {
 	home: "/home/tester",
 	checkout: "/home/tester/src/aimailbox",
+	ids: { uid: 1001, gid: 1001 },
 };
 /** Every sandbox command line starts with this (facts F17, F13). */
 const SANDBOX_HEAD = [
@@ -209,6 +215,8 @@ type Host = {
 	ruleFiles: Map<string, string | undefined>;
 	/** listDir results; an unlisted path lists nothing. */
 	overlays: Map<string, string[]>;
+	/** What the ids function returns; undefined when they cannot be read (capstone AB-1). */
+	ids: { uid: number; gid: number } | undefined;
 	root: string;
 };
 
@@ -222,6 +230,7 @@ function host(root: string = ROOT): Host {
 		missing: [],
 		ruleFiles: new Map(),
 		overlays: new Map(),
+		ids: { uid: 1001, gid: 1001 },
 		root,
 	};
 }
@@ -310,6 +319,11 @@ function world(
 			files.set(file, [...(files.get(file) ?? []), line]);
 		},
 		readLines(file) {
+			// like the real one (capstone BS-1): anything but a regular file or nothing throws
+			const kind = hostLstat(h, file)?.kind;
+			if (kind !== undefined && kind !== "file") {
+				throw new Error(`not a regular file: ${file}`);
+			}
 			return [...(files.get(file) ?? [])];
 		},
 		readFile: (path) => hostReadFile(h, path),
@@ -385,6 +399,7 @@ function world(
 		},
 		findTool: (name) =>
 			h.missing.includes(name) ? undefined : `/usr/bin/${name}`,
+		readIds: () => h.ids,
 	};
 	return { deps, options, calls, files, scratch, interactive, context };
 }
@@ -1905,7 +1920,7 @@ describe("the real file seams, in temporary directories only (fix round 1, IMPOR
 		for (const sub of [
 			".local/bin",
 			".bun",
-			".claude",
+			".claude/rules",
 			".local/share/claude",
 		]) {
 			mkdirSync(join(home, sub), { recursive: true });
@@ -1922,7 +1937,11 @@ describe("the real file seams, in temporary directories only (fix round 1, IMPOR
 				"--harness",
 				"claude",
 			]) as RunArguments,
-			{ home: realpathSync(home), checkout: realpathSync(checkout) },
+			{
+				home: realpathSync(home),
+				checkout: realpathSync(checkout),
+				ids: realIds(),
+			},
 		);
 		const w = world();
 		const deps: RunDeps = { ...w.deps, ...realFileDeps() };
@@ -2255,6 +2274,54 @@ describe("the real process seam, with a harmless sleep only (no pasta, no bwrap)
 		await child.exited;
 		await Bun.sleep(100);
 		expect<string>(groupMembers(child.pid)).toBe("");
+	});
+
+	test("killAll reaches a group whose leader already exited while a descendant holds the output open (capstone CA-1)", async () => {
+		const processes = realProcesses();
+		let leader = 0;
+		const seam: ProcessSeam = {
+			...processes,
+			start(command, options) {
+				const child = processes.start(command, options);
+				leader = child.pid;
+				return child;
+			},
+		};
+		// The leader exits at once; the background sleep keeps the pipe open, so the spawn is
+		// still pending when a signal handler's killAll runs.
+		const pending = spawnInGroup(seam, ["/bin/sh", "-c", "sleep 311 &"], {
+			cwd: dir,
+			env: { PATH: "/usr/bin:/bin" },
+			timeoutMs: 4000,
+		});
+		try {
+			await Bun.sleep(300);
+			expect<boolean>(leader > 0).toBe(true);
+			expect<boolean>(groupMembers(leader).length > 0).toBe(true);
+			processes.killAll();
+			await Bun.sleep(200);
+			expect<string>(groupMembers(leader)).toBe("");
+			const result = await pending;
+			expect<boolean>(result.timedOut).toBe(false);
+		} finally {
+			try {
+				process.kill(-leader, "SIGKILL");
+			} catch {
+				// already gone
+			}
+			await pending.catch(() => undefined);
+		}
+	}, 10000);
+
+	test("a group is released from the live set only after spawnInGroup swept it", async () => {
+		const processes = realProcesses();
+		const result = await spawnInGroup(processes, ["/bin/sh", "-c", "exit 0"], {
+			cwd: dir,
+			env: { PATH: "/usr/bin:/bin" },
+			timeoutMs: 4000,
+		});
+		expect<number | null>(result.exit).toBe(0);
+		expect<number>(processes.liveCount()).toBe(0);
 	});
 
 	test("killAll (the SIGINT and SIGTERM handler) kills every live group", async () => {
@@ -2614,6 +2681,65 @@ describe("the preflight before any paid session (final fix wave B3)", () => {
 			statusCalls: 0,
 		},
 		{
+			name: "the Claude Code rule file carries the marker but an older body (capstone MG-1)",
+			harness: "claude",
+			prepare: (h) =>
+				h.ruleFiles.set(CLAUDE_RULE, `${RULE_MARKER}\nan older rule text\n`),
+			says: [
+				`the Claude Code rule file ${CLAUDE_RULE} is not the text setup writes now`,
+				"run aimailbox setup (it updates an own file)",
+			],
+			statusCalls: 0,
+		},
+		{
+			name: "the Claude Code rule file carries the marker and an empty body",
+			harness: "claude",
+			prepare: (h) => h.ruleFiles.set(CLAUDE_RULE, `${RULE_MARKER}\n`),
+			says: ["run aimailbox setup (it updates an own file)"],
+			statusCalls: 0,
+		},
+		{
+			name: "the Antigravity rule file has trigger: manual above the marker",
+			harness: "agy",
+			prepare: (h) =>
+				h.ruleFiles.set(
+					AGY_RULE,
+					agyRuleText().replace("trigger: always_on", "trigger: manual"),
+				),
+			says: [
+				`the Antigravity rule file ${AGY_RULE} is not the text setup writes now`,
+				"run aimailbox setup (it updates an own file)",
+			],
+			statusCalls: 0,
+		},
+		{
+			name: "the Claude Code rules directory is a symbolic link",
+			harness: "claude",
+			prepare: (h) => h.entries.set(`${HOME}/.claude/rules`, LINK),
+			says: [
+				`${HOME}/.claude/rules is not a real directory that resolves to itself`,
+				"setup refuses it too",
+			],
+			statusCalls: 0,
+		},
+		{
+			name: "the Antigravity config directory resolves elsewhere",
+			harness: "agy",
+			prepare: (h) =>
+				h.resolved.set(`${HOME}/.gemini/config`, "/srv/elsewhere"),
+			says: [
+				`${HOME}/.gemini/config is not a real directory that resolves to itself`,
+			],
+			statusCalls: 0,
+		},
+		{
+			name: "the Antigravity rules directory is a symbolic link",
+			harness: "agy",
+			prepare: (h) => h.entries.set(`${HOME}/.gemini/config/rules`, LINK),
+			says: [`${HOME}/.gemini/config/rules is not a real directory`],
+			statusCalls: 0,
+		},
+		{
 			name: "aimailbox status exits 3 inside the claude sandbox (a launcher whose checkout is not bound)",
 			harness: "both",
 			prepare: () => {},
@@ -2721,4 +2847,204 @@ describe("the preflight before any paid session (final fix wave B3)", () => {
 			`preflight: after the version calls and before any paid call, the host checks that ${CLAUDE_RULE} (never CLAUDE_CONFIG_DIR: the sandbox reads ${HOME}/.claude) and ${AGY_RULE} are the files setup writes, for each harness run, and aimailbox status must exit 0 inside each harness's sandbox (no model call); a failure stops the run before the first session, is not retried and is not counted as a failed session`,
 		);
 	});
+});
+
+describe("the sandbox runs as the owner's uid and gid (capstone AB-1)", () => {
+	const IDS = ["--share-net", "--uid", "1001", "--gid", "1001", "--"];
+
+	function holdsIds(command: string[]): boolean {
+		const at = command.indexOf("--share-net");
+		return (
+			at > command.indexOf("bwrap") &&
+			IDS.every((part, i) => command[at + i] === part)
+		);
+	}
+
+	test("every sandbox command line, the login step's included, passes --uid and --gid from the ids function", async () => {
+		const w = world();
+		await main(["--scratch-root", ROOT, "--yes"], w.context);
+		const login = world();
+		await main(
+			["--scratch-root", ROOT, "--login", "agy", "--yes"],
+			login.context,
+		);
+		const all = [...w.calls, ...login.interactive];
+		expect<number>(all.length > 100 ? 1 : 0).toBe(1);
+		for (const call of all) expect<boolean>(holdsIds(call.command)).toBe(true);
+	});
+
+	test("other ids reach the command line", async () => {
+		const h = host();
+		h.ids = { uid: 1234, gid: 5678 };
+		const w = world(ok, new Map(), h);
+		await main(
+			["--scratch-root", ROOT, "--harness", "claude", "--yes"],
+			w.context,
+		);
+		const first = w.calls[0]?.command ?? [];
+		const at = first.indexOf("--uid");
+		expect<unknown>(first.slice(at, at + 4)).toEqual([
+			"--uid",
+			"1234",
+			"--gid",
+			"5678",
+		]);
+	});
+
+	for (const extra of [[], ["--yes"], ["--login", "agy", "--yes"]]) {
+		test(`ids that cannot be read: ${["main", ...extra].join(" ")} says so, exits 1 and starts nothing`, async () => {
+			const h = host();
+			h.ids = undefined;
+			const w = world(ok, new Map(), h);
+			const out = await main(["--scratch-root", ROOT, ...extra], w.context);
+			expect<number>(out.exit).toBe(1);
+			expect<string>(out.stdout).toContain(
+				"refused: the user and group ids of this process could not be read",
+			);
+			expect<number>(w.calls.length).toBe(0);
+			expect<number>(w.interactive.length).toBe(0);
+			expect<number>(w.scratch.length).toBe(0);
+		});
+	}
+
+	test("runAll itself refuses a plan without ids", async () => {
+		const w = world();
+		const { ids: _ids, ...noIds } = CONTEXT;
+		const report = await runAll(planRuns(args(), noIds), w.deps, w.options);
+		expect<string>(report.stop).toBe("refused");
+		expect<string>(report.lines.join("\n")).toContain(
+			"the user and group ids of this process could not be read",
+		);
+		expect<number>(w.calls.length).toBe(0);
+		expect<number>(w.scratch.length).toBe(0);
+	});
+});
+
+describe("the results file is checked before it is read, and the real reader never crashes or hangs (capstone BS-1)", () => {
+	function realWorld(name: string): {
+		dir: string;
+		plan(results: string): Plan;
+	} {
+		const dir = realpathSync(
+			mkdtempSync(join(tmpdir(), `dogfood-bs1-${name}-`)),
+		);
+		const home = join(dir, "home");
+		const checkout = join(dir, "checkout");
+		for (const sub of [
+			".local/bin",
+			".bun",
+			".claude",
+			".local/share/claude",
+		]) {
+			mkdirSync(join(home, sub), { recursive: true });
+		}
+		mkdirSync(join(checkout, "src"), { recursive: true });
+		writeFileSync(join(checkout, "tsconfig.json"), "{}");
+		mkdirSync(join(dir, "out"));
+		return {
+			dir,
+			plan: (results) =>
+				planRuns(
+					parseRunArguments([
+						"--scratch-root",
+						join(dir, "scratch"),
+						"--harness",
+						"claude",
+						"--results",
+						results,
+					]) as RunArguments,
+					{ home, checkout, ids: { uid: 1001, gid: 1001 } },
+				),
+		};
+	}
+
+	const kinds: [string, (file: string, dir: string) => string][] = [
+		[
+			"a symbolic link",
+			(file, dir) => {
+				writeFileSync(join(dir, "target.jsonl"), "");
+				symlinkSync(join(dir, "target.jsonl"), file);
+				return file;
+			},
+		],
+		[
+			"a directory",
+			(file) => {
+				mkdirSync(file);
+				return file;
+			},
+		],
+		[
+			"a FIFO",
+			(file) => {
+				const made = spawnSync("mkfifo", [file]);
+				if (made.status !== 0) throw new Error("mkfifo failed");
+				return file;
+			},
+		],
+		[
+			"a path below a regular file",
+			(_file, dir) => {
+				writeFileSync(join(dir, "out", "plain"), "");
+				return join(dir, "out", "plain", "results.jsonl");
+			},
+		],
+	];
+	for (const [label, make] of kinds) {
+		test(`with the real seams, a results path that is ${label} is refused: no crash, no hang, nothing started`, async () => {
+			const r = realWorld(label.replaceAll(" ", "-"));
+			try {
+				const results = make(join(r.dir, "out", "results.jsonl"), r.dir);
+				const w = world();
+				const deps: RunDeps = { ...w.deps, ...realFileDeps() };
+				const report = await runAll(r.plan(results), deps, {
+					uuid: w.options.uuid,
+					scratch: realScratch(),
+				});
+				expect<string>(report.stop).toBe("refused");
+				expect<number>(w.calls.length).toBe(0);
+			} finally {
+				rmSync(r.dir, { recursive: true, force: true });
+			}
+		}, 5000);
+	}
+
+	test("the real readLines refuses a FIFO, a directory and a link at once, and an error becomes a refusal of the run, never its text", async () => {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "dogfood-bs1-read-")));
+		try {
+			const fifo = join(dir, "fifo.jsonl");
+			if (spawnSync("mkfifo", [fifo]).status !== 0) throw new Error("mkfifo");
+			mkdirSync(join(dir, "dir.jsonl"));
+			writeFileSync(join(dir, "real.jsonl"), '{"a":1}\n');
+			symlinkSync(join(dir, "real.jsonl"), join(dir, "link.jsonl"));
+			const files = realFileDeps();
+			for (const name of ["fifo.jsonl", "dir.jsonl", "link.jsonl"]) {
+				expect(() => files.readLines(join(dir, name))).toThrow(
+					"not a regular file",
+				);
+			}
+			expect<string[]>(files.readLines(join(dir, "real.jsonl"))).toEqual([
+				'{"a":1}',
+			]);
+			expect<string | undefined>(realReadFile(fifo)).toBe(undefined);
+			// a host check that wrongly passes the FIFO: the read is the last line of defence
+			// host(dir): under dir only what is planted exists, so the failures file is absent
+			const h = host(dir);
+			h.entries.set(dir, { kind: "dir", uid: 1001, mode: DIR_MODE });
+			h.entries.set(fifo, { kind: "file", uid: 1001, mode: 0o100600 });
+			const w = world(ok, new Map(), h);
+			const deps: RunDeps = { ...w.deps, readLines: files.readLines };
+			const report = await runAll(plan("--results", fifo), deps, w.options);
+			expect<string>(report.stop).toBe("refused");
+			expect<string>(report.lines.join("\n")).toContain(
+				`the results file ${fifo} could not be read as a regular file`,
+			);
+			expect<string>(report.lines.join("\n")).not.toContain(
+				"not a regular file",
+			);
+			expect<number>(w.calls.length).toBe(0);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 5000);
 });
