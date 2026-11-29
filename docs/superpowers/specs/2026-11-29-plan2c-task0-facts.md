@@ -193,6 +193,18 @@ export const AGY_RESUME_ARGS = [
 
 The result wording of a denied call and of command-not-found was NOT observed in a transcript; the scorer's labels are heuristics.
 
+## F13 Killing the sandbox kills what runs in it only with `--die-with-parent`: MEASURED
+
+`bwrap ... --unshare-all -- sh -c 'sleep N'` with the outer `bwrap` process killed with SIGKILL: the inner `sleep` survived (an orphan inside
+the sandbox, which for `agy` would be an agent running with all approvals). With `--die-with-parent` before the other options the inner
+process was gone. So every sandbox command line starts with `--die-with-parent`, and a timeout kills the outer process.
+
+## F14 Harness versions, for the results records: MEASURED
+
+`claude --version` prints `2.1.332 (Claude Code)` and `agy --version` prints `1.5.19`; both run inside the sandbox without a login and
+without a model call. `agy --help` lists `--print-timeout` ("optional time limit for print mode; 0 waits until the turn completes"): use it
+for `agy` sessions as well as the outer timeout (there is no turn-limit flag for `agy`).
+
 ## F11 The quota or login stop signature: NOT OBSERVED
 
 Not provoked. A login failure in `agy` prints "Authentication required" and a URL and, in a print run without standard input closed, can wait for
