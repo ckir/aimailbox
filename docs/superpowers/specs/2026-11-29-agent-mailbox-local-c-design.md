@@ -175,12 +175,21 @@ terminal rule, because an agent must not be able to defeat it). The existing dis
   other rules and memory included: that is what a real agent sees, so it is the condition measured, and the report names the versions.
 - Permissions in print mode: print mode soft-denies a shell call that needs approval unless an allow rule or the skip flag covers it (harness
   facts, "No human reachable"), so without a grant the shims and the lookup would never run and the test would measure nothing. `run.ts`
-  gives each session one per-invocation grant for the shell tool only, in the scratch directory, and never edits the owner's settings. Which
-  grant each harness offers is measured in task 0. Already measured on 2026-11-29: `agy` 1.5.18's `--help` lists
-  `--dangerously-skip-permissions` ("auto-approve all tool permission requests") and no narrower grant, plus `--continue`,
-  `--conversation` and `--print-timeout`; so unless task 0 finds a narrower grant, the builder stops and brings the owner that fact, because the flag lets the agent run any
-  command as the owner's user in their real home; the options are a narrower grant, running that harness's suite under a throwaway
-  operating-system user, or dropping that harness from the suite. The report states the grant used.
+  gives each session one per-invocation grant, in the scratch directory, and never edits the owner's settings. Which grant each harness
+  offers is measured in task 0. Already measured on 2026-11-29: `agy` 1.5.18's `--help` lists `--dangerously-skip-permissions`
+  ("auto-approve all tool permission requests") and no narrower grant, plus `--continue`, `--conversation` and `--print-timeout`.
+  DECIDED by the owner on 2026-11-29 (agy and the driver agreed): the `agy` suite does not run with that flag as the owner's user, because the
+  owner's shell environment holds secret-named variables (names only were looked at: for example `GITHUB_TOKEN`, `MONGODB_PASSWORD`, brokerage
+  keys) and the home directory holds `~/.ssh`. It runs inside `bwrap` (bubblewrap 0.11.1, installed, MEASURED working on this machine):
+  `--clearenv` with an explicit minimal environment, `--tmpfs` over the home directory and `/tmp`, and only these binds: the `agy`, `bun`
+  and (for the Claude suite) `claude` binaries' directories, the checkout read-only, the `agy` credential file and configuration read-only,
+  the owner's real rule files and global instruction files read-only (so the condition measured is still the real installation), the
+  harness's own transcript folder writable (the scorer reads it), the scratch directory writable; the network stays on because the model needs
+  it. Stated residual risk: the agent can read the one bound credential file, as it can in everyday use. Task 0 measures whether `agy` runs
+  and stays logged in under that mask and which extra directories it must write (for example logs); if it does not work, the builder stops
+  and brings the owner the choice of dropping `agy` from the synthetic suite. For Claude Code, task 0 tries first a per-invocation allow
+  limited to the shim names and `aimailbox` (a prefix pattern); if that is not enough the same sandbox is used. `run.ts` builds an explicit
+  minimal environment for both harnesses and never passes the caller's environment through. The report states the grant and the sandbox used.
 - Bounds: every session has a turn limit and a wall-clock timeout; `run.ts` writes one result record per finished session (harness, version,
   case, session identifier, start time) to a scratch results file, so a killed run resumes and never repeats a finished session; a quota stop
   from a harness stops the whole run and is reported, never retried (the owner decides). A harness upgrade during the period is visible
@@ -193,9 +202,11 @@ terminal rule, because an agent must not be able to defeat it). The existing dis
   percent, false alarms <= 5 percent; revise the rule above 10 percent false alarms or below 50 percent lookup; plan 3 waits in between or on a
   large gap between harnesses. The rule for "pass" and "revise" is on the observed rate, with the interval printed beside it. What the sample
   can show: with 20 controls per harness, zero false alarms still leaves an upper 95 percent bound near 16 percent (Wilson), so "false alarms
-  <= 5 percent" cannot be demonstrated, only observed; about 80 controls with zero false alarms bound it near 4.6 percent. The owner chooses
-  before the run: read that threshold as an observed rate (the proposal; cheapest), or enlarge the control arm (60 controls bound zero
-  alarms near 6 percent, 80 near 4.6 percent; more quota).
+  <= 5 percent" cannot be demonstrated, only observed (about 80 controls with zero alarms would bound it near 4.6 percent). DECIDED by the
+  owner on 2026-11-29 (agy and the driver agreed): a staged rule per harness, the harnesses never pooled for the decision (they run
+  different models, and plan 3 waits on a large gap between them), pooling only for the report's headline. Stage 1: 20 controls; at most 1
+  false alarm passes that harness; 2 or 3 expand that harness to 40; 4 or more means revise the rule. Stage 2 (40 controls): at most 2 passes;
+  5 or more means revise; 3 or 4 is reported as ambiguous and the owner decides. The report always prints the counts and the intervals.
 - Scope against spec 13.2: this run measures its first bullet only (the unprompted lookup rate by defect type and the false-alarm rate).
   The other four (unprompted note writes with sending allowed, the effect of a poisoned summary, the rate of acting on poisoned workarounds,
   outdated workarounds shown as current) need `policy allow`, stranger text or a service, which this slice does not have; they wait for
@@ -227,8 +238,11 @@ launcher guard also checks `<bun>` and its message does not point at the launche
 `uninstall --harness none` so `--policy` and `--store` can run alone (4); a link anywhere below the harness directory stays refused even
 though a dotfiles layout could use one (checked: on this owner's machine `~/.claude` and `~/.gemini/config` are real directories; loosening
 is a later, reversible call for the owner) (4.1); setup refuses the launcher under a Bun older than the measured floor, because Bun ignores unknown flags silently (4.2); per-session permission grant, bounds, resumable results, a marked synthetic root and the scorer's counting rule (7); the "false alarms
-<= 5 percent" threshold is read as an observed rate unless the owner enlarges the control arm (7); this run measures the first bullet of
+<= 5 percent" threshold is read as an observed rate under the staged rule (7); this run measures the first bullet of
 spec 13.2 only (7).
+Decided by the owner on 2026-11-29, after a negotiation between agy and the driver (both ALIGNED): the staged false-alarm rule per harness
+and the `bwrap` sandbox for the `agy` suite (7). The other two points of that negotiation (the scope against spec 13.2, and links below the
+harness directory staying refused) were not put to the owner as choices; approving this document confirms them.
 
 ## 9. Left to the builder
 
