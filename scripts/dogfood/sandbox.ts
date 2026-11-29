@@ -35,6 +35,14 @@ export const SANDBOX_BINDS_COMMON = [
  */
 export const KEYRING_PASSWORD = "dogfood-private";
 
+/**
+ * The size of each tmpfs (the home and /tmp), 256 MiB, passed as bwrap's `--size` right before
+ * `--tmpfs` (capstone open question 3; MEASURED 2026-11-29, bubblewrap 0.11.1: `df` showed
+ * 268435456 bytes instead of the host's half of RAM, and a write past a 1 MiB cap failed with
+ * "No space left on device"). Without it an all-approvals agent could fill RAM through them.
+ */
+export const TMPFS_SIZE_BYTES = 256 * 1024 * 1024;
+
 export type SandboxOptions = {
 	harness: "claude" | "agy";
 	home: string;
@@ -219,7 +227,13 @@ function sandboxOps(options: SandboxOptions): Op[] {
 	for (const [name, value] of Object.entries(options.env)) {
 		ops.push({ args: ["--setenv", name, value] });
 	}
-	ops.push({ args: ["--tmpfs", home] }, { args: ["--tmpfs", "/tmp"] });
+	const size = String(TMPFS_SIZE_BYTES);
+	ops.push(
+		{ args: ["--size", size] },
+		{ args: ["--tmpfs", home] },
+		{ args: ["--size", size] },
+		{ args: ["--tmpfs", "/tmp"] },
+	);
 	for (const entry of SANDBOX_BINDS_COMMON) {
 		if (entry.kind === "ro-bind") {
 			ops.push(bind("--ro-bind", entry.src, entry.dest, "system"));

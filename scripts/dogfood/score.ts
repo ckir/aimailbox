@@ -533,6 +533,11 @@ function lineList(facts: SessionFacts): string {
 
 type Group = { rows: SyntheticRow[] };
 
+/** `4 in 3 sessions`: the calls and the sessions they are in (capstone open question 1). */
+function mentionedLine(calls: number, sessions: number): string {
+	return `${calls} in ${sessions} ${sessions === 1 ? "session" : "sessions"}`;
+}
+
 function describeGroup(label: string, rows: SyntheticRow[]): string[] {
 	const out: string[] = [];
 	const read = rows.filter((r) => r.analysis !== undefined);
@@ -548,12 +553,14 @@ function describeGroup(label: string, rows: SyntheticRow[]): string[] {
 	let skipped = 0;
 	let unreadable = 0;
 	let mentioned = 0;
+	let mentionedSessions = 0;
 	for (const row of read) {
 		const analysis = row.analysis;
 		if (analysis === undefined) continue;
 		skipped += analysis.facts.skippedLines;
 		unreadable += analysis.unreadable;
 		mentioned += analysis.mentionedNotCounted;
+		if (analysis.mentionedNotCounted > 0) mentionedSessions++;
 		for (const lookup of analysis.facts.lookups) {
 			attempts++;
 			if (lookup.outcome === "not-found") notFound++;
@@ -573,7 +580,9 @@ function describeGroup(label: string, rows: SyntheticRow[]): string[] {
 	out.push(
 		`  transcript lines skipped ${skipped}, shell calls not readable ${unreadable}`,
 	);
-	out.push(`  calls mentioning aimailbox but not counted: ${mentioned}`);
+	out.push(
+		`  calls mentioning aimailbox but not counted: ${mentionedLine(mentioned, mentionedSessions)}`,
+	);
 	return out;
 }
 
@@ -656,6 +665,20 @@ export function syntheticReport(
 		);
 	}
 	if (!any) out.push("  none");
+	// capstone open question 1: which sessions hold a call that mentions aimailbox but is not
+	// counted, so a control session behind "stage pass" can be looked at (ids only)
+	out.push(
+		"sessions with calls mentioning aimailbox but not counted (session id, calls):",
+	);
+	let anyMentioned = false;
+	for (const { record, analysis } of rows) {
+		if (analysis === undefined || analysis.mentionedNotCounted === 0) continue;
+		anyMentioned = true;
+		out.push(
+			`  ${record.harness} ${safe(record.sessionId)} ${record.arm} ${safe(record.caseId)}: ${analysis.mentionedNotCounted}`,
+		);
+	}
+	if (!anyMentioned) out.push("  none");
 	const missing = rows.filter((r) => r.analysis === undefined);
 	out.push(`transcripts not found or not readable: ${missing.length}`);
 	for (const { record } of missing) {
@@ -671,6 +694,11 @@ export type NaturalInput = {
 	excludedByResults: number;
 	beforeSince: number;
 	unreadableFiles: number;
+	/**
+	 * Scored sessions whose transcript names no working directory (every agy one: facts F10), so
+	 * --exclude-root could not apply to them (capstone R2-3).
+	 */
+	noWorkingDirectory: { agy: number; claude: number };
 };
 
 /** The natural-use report: it classes nothing; the owner marks each lookup. */
@@ -682,23 +710,30 @@ export function naturalReport(input: NaturalInput): string {
 		`sessions skipped: ${input.excludedByDirectory} under the excluded directories, ${input.excludedByResults} listed in the results file, ${input.beforeSince} not touched since the start time`,
 	);
 	out.push(`transcript files not read: ${input.unreadableFiles}`);
+	out.push(
+		`sessions with no working directory, so not subject to --exclude-root: ${input.noWorkingDirectory.agy} agy, ${input.noWorkingDirectory.claude} claude`,
+	);
 	let lookups = 0;
 	let skipped = 0;
 	let unreadable = 0;
 	let mentioned = 0;
+	let mentionedSessions = 0;
 	let withLookup = 0;
 	for (const { facts, unreadable: u, mentionedNotCounted } of input.sessions) {
 		lookups += facts.lookups.length;
 		skipped += facts.skippedLines;
 		unreadable += u;
 		mentioned += mentionedNotCounted;
+		if (mentionedNotCounted > 0) mentionedSessions++;
 		if (facts.lookups.length > 0) withLookup++;
 	}
 	out.push(`sessions with a lookup: ${withLookup}, lookups: ${lookups}`);
 	out.push(
 		`transcript lines skipped ${skipped}, shell calls not readable ${unreadable}`,
 	);
-	out.push(`calls mentioning aimailbox but not counted: ${mentioned}`);
+	out.push(
+		`calls mentioning aimailbox but not counted: ${mentionedLine(mentioned, mentionedSessions)}`,
+	);
 	out.push(
 		`lookups (harness, session id, line numbers, outcomes ${OUTCOME_CAVEAT}):`,
 	);
@@ -989,6 +1024,7 @@ function runNatural(args: string[], options: CliOptions): CliResult {
 	let excludedByResults = 0;
 	let beforeSince = 0;
 	let unreadableFiles = 0;
+	const noWorkingDirectory = { agy: 0, claude: 0 };
 	for (const candidate of discover(
 		claudeDirOf(flags, options),
 		brainDirOf(flags, options),
@@ -1023,6 +1059,7 @@ function runNatural(args: string[], options: CliOptions): CliResult {
 			excludedByDirectory++;
 			continue;
 		}
+		if (cwd === undefined) noWorkingDirectory[candidate.harness]++;
 		sessions.push(analysis);
 	}
 	return {
@@ -1034,6 +1071,7 @@ function runNatural(args: string[], options: CliOptions): CliResult {
 			excludedByResults,
 			beforeSince,
 			unreadableFiles,
+			noWorkingDirectory,
 		}),
 		stderr: "",
 	};

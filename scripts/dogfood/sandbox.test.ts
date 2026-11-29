@@ -13,6 +13,7 @@ import {
 	type SandboxOptions,
 	sandboxCommand,
 	scratchPaths,
+	TMPFS_SIZE_BYTES,
 } from "./sandbox.ts";
 
 const HOME = "/home/tester";
@@ -99,6 +100,7 @@ const ARITY: Readonly<Record<string, number>> = {
 	"--clearenv": 0,
 	"--setenv": 2,
 	"--tmpfs": 1,
+	"--size": 1,
 	"--ro-bind": 2,
 	"--bind": 2,
 	"--symlink": 2,
@@ -217,6 +219,25 @@ describe("bwrapArgs, both harnesses", () => {
 					if (under(m.dest, "/tmp")) expect<boolean>(i > tmp).toBe(true);
 				}
 			});
+		});
+
+		test(`${harness}: every tmpfs (the home and /tmp) is capped at 256 MiB by --size right before it (capstone open question 3)`, () => {
+			expect<number>(TMPFS_SIZE_BYTES).toBe(256 * 1024 * 1024);
+			const list = ops(bwrapArgs(options(harness)));
+			const tmpfs = list
+				.map((op, i) => ({ op, i }))
+				.filter(({ op }) => op.flag === "--tmpfs");
+			expect<string[]>(tmpfs.map(({ op }) => op.values[0] ?? "")).toEqual([
+				HOME,
+				"/tmp",
+			]);
+			for (const { i } of tmpfs) {
+				expect<unknown>(list[i - 1]).toEqual({
+					flag: "--size",
+					values: ["268435456"],
+				});
+			}
+			expect<number>(list.filter((op) => op.flag === "--size").length).toBe(2);
 		});
 
 		test(`${harness}: nothing is mounted at the home itself except the tmpfs, and no source is the home or above it`, () => {

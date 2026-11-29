@@ -47,6 +47,7 @@ import {
 	sandboxCommand,
 	scratchPaths,
 	spellingProblem,
+	TMPFS_SIZE_BYTES,
 	within,
 } from "./sandbox.ts";
 import type { Harness } from "./score.ts";
@@ -487,7 +488,7 @@ export function printPlan(plan: Plan, deps: Pick<RunDeps, "listDir">): string {
 		"limits: a SIGKILL of the runner itself cannot be handled: the sandbox then runs until the harness ends (Claude by --max-turns, agy by --print-timeout 540s); no mechanism found (facts F17 addendum)",
 	);
 	out.push(
-		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (never touching /run/user, /run/dbus or /var/run; all but the root-owned system binds such as /etc/resolv.conf, which is a link here, must also be no link and resolve to themselves); --unshare-all --share-net inside pasta, then --uid and --gid so everything runs as the owner's uid and gid (inside pasta it would otherwise run as uid 0); never the home itself`,
+		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp, ${TMPFS_SIZE_BYTES / (1024 * 1024)} MiB each; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (never touching /run/user, /run/dbus or /var/run; all but the root-owned system binds such as /etc/resolv.conf, which is a link here, must also be no link and resolve to themselves); --unshare-all --share-net inside pasta, then --uid and --gid so everything runs as the owner's uid and gid (inside pasta it would otherwise run as uid 0); never the home itself`,
 	);
 	out.push(
 		`network: a private network namespace through pasta (${PASTA_ARGS.slice(0, -1).join(" ")}): no port forwarding either way, no host loopback, no host abstract sockets such as the X server (facts F17 and its addendum); outbound connections are not restricted, and services on the host that listen on all interfaces can still be reachable through a host address that is not copied into the sandbox, for example a container bridge address; each sandbox runs in its own process group, killed as a group on a timeout or on SIGINT, SIGTERM, SIGHUP or SIGQUIT of the runner`,
@@ -1750,10 +1751,12 @@ export function installSignalKills(
 	}
 }
 
-/** The real ids: this process's uid and gid, or undefined when the platform gives none. */
-export function realIds(): Ids | undefined {
-	const uid = process.getuid?.();
-	const gid = process.getgid?.();
+/** The real ids: this process's uid and gid, or undefined when the platform gives either none. */
+export function realIds(
+	source: { getuid?: () => number; getgid?: () => number } = process,
+): Ids | undefined {
+	const uid = source.getuid?.();
+	const gid = source.getgid?.();
 	return uid === undefined || gid === undefined ? undefined : { uid, gid };
 }
 

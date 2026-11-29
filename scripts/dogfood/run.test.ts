@@ -2907,6 +2907,20 @@ describe("the sandbox runs as the owner's uid and gid (capstone AB-1)", () => {
 		});
 	}
 
+	test("realIds reads the process's uid and gid, and gives undefined when either is unavailable (capstone R2-5)", () => {
+		expect<unknown>(realIds()).toEqual({
+			uid: process.getuid?.(),
+			gid: process.getgid?.(),
+		});
+		expect<unknown>(realIds({ getuid: () => 5, getgid: () => 6 })).toEqual({
+			uid: 5,
+			gid: 6,
+		});
+		expect<unknown>(realIds({})).toBe(undefined);
+		expect<unknown>(realIds({ getuid: () => 5 })).toBe(undefined);
+		expect<unknown>(realIds({ getgid: () => 6 })).toBe(undefined);
+	});
+
 	test("runAll itself refuses a plan without ids", async () => {
 		const w = world();
 		const { ids: _ids, ...noIds } = CONTEXT;
@@ -3008,6 +3022,73 @@ describe("the results file is checked before it is read, and the real reader nev
 			}
 		}, 5000);
 	}
+
+	test("a results file behind a symlinked PARENT directory is refused, and readLines is never called before the check (capstone R2-2)", async () => {
+		const h = host();
+		h.entries.set("/srv/linked", LINK);
+		h.entries.set("/srv/linked/results.jsonl", {
+			kind: "file",
+			uid: 1001,
+			mode: 0o100600,
+		});
+		const w = world(ok, new Map(), h);
+		let reads = 0;
+		const deps: RunDeps = {
+			...w.deps,
+			readLines(file) {
+				reads++;
+				return w.deps.readLines(file);
+			},
+		};
+		const report = await runAll(
+			plan("--results", "/srv/linked/results.jsonl"),
+			deps,
+			w.options,
+		);
+		expect<string>(report.stop).toBe("refused");
+		expect<string>(report.lines.join("\n")).toContain(
+			"its parent /srv/linked does not exist or resolves to another path",
+		);
+		expect<number>(reads).toBe(0);
+		expect<number>(w.calls.length).toBe(0);
+	});
+
+	test("with the real seams, a regular results.jsonl behind a symlinked parent directory is refused before the real readLines runs", async () => {
+		const r = realWorld("linked-parent");
+		try {
+			mkdirSync(join(r.dir, "real-out"));
+			writeFileSync(
+				join(r.dir, "real-out", "results.jsonl"),
+				`${record("claude", "grid-table", "defect", 0)}\n`,
+			);
+			symlinkSync(join(r.dir, "real-out"), join(r.dir, "linked-out"));
+			const w = world();
+			const files = realFileDeps();
+			let reads = 0;
+			const deps: RunDeps = {
+				...w.deps,
+				...files,
+				readLines(file) {
+					reads++;
+					return files.readLines(file);
+				},
+			};
+			const report = await runAll(
+				r.plan(join(r.dir, "linked-out", "results.jsonl")),
+				deps,
+				{ uuid: w.options.uuid, scratch: realScratch() },
+			);
+			expect<string>(report.stop).toBe("refused");
+			expect<number>(reads).toBe(0);
+			expect<number>(w.calls.length).toBe(0);
+			// the real reader alone would have followed the parent link
+			expect<number>(
+				files.readLines(join(r.dir, "linked-out", "results.jsonl")).length,
+			).toBe(1);
+		} finally {
+			rmSync(r.dir, { recursive: true, force: true });
+		}
+	}, 5000);
 
 	test("the real readLines refuses a FIFO, a directory and a link at once, and an error becomes a refusal of the run, never its text", async () => {
 		const dir = realpathSync(mkdtempSync(join(tmpdir(), "dogfood-bs1-read-")));

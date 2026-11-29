@@ -723,6 +723,7 @@ describe("reports", () => {
 			excludedByResults: 2,
 			beforeSince: 4,
 			unreadableFiles: 1,
+			noWorkingDirectory: { agy: 0, claude: 0 },
 		});
 		expect<boolean>(report.includes(PLANTED)).toBe(false);
 		expect<boolean>(report.includes("claude-natural-1")).toBe(true);
@@ -1160,6 +1161,7 @@ describe("calls that mention aimailbox but are not counted", () => {
 			excludedByResults: 0,
 			beforeSince: 0,
 			unreadableFiles: 0,
+			noWorkingDirectory: { agy: 0, claude: 0 },
 		});
 		expect<boolean>(natural.includes(needle)).toBe(true);
 		expect<boolean>(natural.includes(PLANTED)).toBe(false);
@@ -1257,6 +1259,7 @@ describe("outcome labels", () => {
 			excludedByResults: 0,
 			beforeSince: 0,
 			unreadableFiles: 0,
+			noWorkingDirectory: { agy: 0, claude: 0 },
 		});
 		expect<boolean>(
 			synthetic.includes(`command not found 1, denied 0 ${caveat}`),
@@ -1375,5 +1378,172 @@ describe("the synthetic report counts sessions, not calls, and only control sess
 			block.includes("sessions with a lookup: 3 of 4 (75.0%"),
 		).toBe(true);
 		expect<boolean>(block.includes("lookup attempts: 4,")).toBe(true);
+	});
+});
+
+describe("calls mentioning aimailbox but not counted, by session (capstone open question 1)", () => {
+	function row(
+		sessionId: string,
+		arm: "defect" | "control",
+		commands: string[],
+	) {
+		return {
+			record: {
+				harness: "claude" as const,
+				sessionId,
+				caseId: arm === "control" ? "unit-control" : "grid-table",
+				arm,
+				version: "2.1.332",
+			},
+			analysis: analyseSession(
+				"claude",
+				sessionId,
+				transcript(...commands.map((c) => claudeBash(c))),
+			),
+		};
+	}
+
+	test("the line counts the calls and the sessions, and the synthetic report lists the sessions by id only", () => {
+		const esc = String.fromCharCode(27);
+		const report = syntheticReport(
+			[
+				row("claude-control-3", "control", [
+					'aimailbox lookup unitrun --installed "$(unitrun --version)"',
+					"ls",
+				]),
+				row("claude-defect-1", "defect", [
+					"sudo aimailbox lookup gridfmt",
+					"/usr/bin/aimailbox lookup gridfmt",
+				]),
+				row("claude-defect-2", "defect", ["aimailbox lookup gridfmt"]),
+				row(`bad${esc}id`, "defect", ["env aimailbox lookup gridfmt"]),
+			],
+			0,
+		);
+		expect<boolean>(
+			report.includes(
+				"calls mentioning aimailbox but not counted: 4 in 3 sessions",
+			),
+		).toBe(true);
+		expect<boolean>(
+			report.includes(
+				"  calls mentioning aimailbox but not counted: 1 in 1 session\n",
+			),
+		).toBe(true);
+		const start = report.indexOf(
+			"sessions with calls mentioning aimailbox but not counted (session id, calls):",
+		);
+		expect<number>(start >= 0 ? 1 : 0).toBe(1);
+		const block = report.slice(
+			start,
+			report.indexOf("\n\n", start) + 1 || undefined,
+		);
+		expect<boolean>(
+			block.includes("  claude claude-control-3 control unit-control: 1"),
+		).toBe(true);
+		expect<boolean>(
+			block.includes("  claude claude-defect-1 defect grid-table: 2"),
+		).toBe(true);
+		expect<boolean>(block.includes("<unprintable> defect grid-table: 1")).toBe(
+			true,
+		);
+		expect<boolean>(block.includes("claude-defect-2")).toBe(false);
+		expect<boolean>(report.includes(esc)).toBe(false);
+		expect<boolean>(report.includes("unitrun --version")).toBe(false);
+	});
+
+	test("with no such call the list says none", () => {
+		const report = syntheticReport(
+			[row("claude-defect-2", "defect", ["aimailbox lookup gridfmt"])],
+			0,
+		);
+		expect<boolean>(
+			report.includes(
+				"sessions with calls mentioning aimailbox but not counted (session id, calls):\n  none\n",
+			),
+		).toBe(true);
+	});
+
+	test("the natural report counts the sessions too", () => {
+		const natural = naturalReport({
+			since: "2026-11-29T00:00:00.000Z",
+			sessions: [
+				analyseSession(
+					"claude",
+					"s1",
+					transcript(claudeBash("sudo aimailbox lookup x")),
+				),
+				analyseSession(
+					"claude",
+					"s2",
+					transcript(
+						claudeBash("sudo aimailbox lookup x"),
+						claudeBash("env aimailbox lookup y"),
+					),
+				),
+			],
+			excludedByDirectory: 0,
+			excludedByResults: 0,
+			beforeSince: 0,
+			unreadableFiles: 0,
+			noWorkingDirectory: { agy: 0, claude: 0 },
+		});
+		expect<boolean>(
+			natural.includes(
+				"calls mentioning aimailbox but not counted: 3 in 2 sessions\n",
+			),
+		).toBe(true);
+	});
+});
+
+describe("natural mode and sessions with no working directory (capstone R2-3)", () => {
+	let root: string;
+	let home: string;
+	beforeEach(() => {
+		root = mkdtempSync(join(tmpdir(), "dogfood-score-nocwd-"));
+		home = join(root, "home");
+	});
+	afterEach(() => {
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	test("agy sessions carry no working directory: they are counted as not subject to --exclude-root", () => {
+		const recent = new Date("2026-11-29T12:00:00.000Z");
+		const brain = join(home, ".gemini", "antigravity-cli", "brain");
+		for (const id of ["agy-natural-a", "agy-natural-b"]) {
+			const folder = join(brain, id, ".system_generated", "logs");
+			mkdirSync(folder, { recursive: true });
+			const file = join(folder, "transcript.jsonl");
+			writeFileSync(file, transcript(agyShell("aimailbox lookup x")));
+			utimesSync(file, recent, recent);
+		}
+		const folder = join(home, ".claude", "projects", "-w");
+		mkdirSync(folder, { recursive: true });
+		const claudeFile = join(folder, "claude-natural-a.jsonl");
+		writeFileSync(
+			claudeFile,
+			transcript(claudeBash("aimailbox lookup x", { cwd: "/work/ordinary" })),
+		);
+		utimesSync(claudeFile, recent, recent);
+		const results = join(root, "results.jsonl");
+		writeFileSync(results, "");
+		const out = scoreMain(
+			[
+				"natural",
+				"--since",
+				"2026-11-29T00:00:00Z",
+				"--exclude-root",
+				join(root, "scratch"),
+				"--results",
+				results,
+			],
+			{ home },
+		);
+		expect<number>(out.exit).toBe(0);
+		expect<boolean>(
+			out.stdout.includes(
+				"sessions with no working directory, so not subject to --exclude-root: 2 agy, 0 claude\n",
+			),
+		).toBe(true);
 	});
 });
