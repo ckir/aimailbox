@@ -1,17 +1,27 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cases } from "./prompts.ts";
-import { SHIM_NAMES, writeShims } from "./shims.ts";
+import {
+	ensureRealDir,
+	freshRealDir,
+	SHIM_NAMES,
+	writeFileNoFollow,
+	writeShims,
+} from "./shims.ts";
 
 const FORBIDDEN = ["mailbox", "note", "box", "lookup"];
 
@@ -225,5 +235,90 @@ describe("unitrun, the control", () => {
 		expect<number | null>(cut.exit).toBe(0);
 		expect<number | null>(crash.exit).toBe(1);
 		expect<string>(out.stdout).not.toBe(cut.stdout);
+	});
+});
+
+describe("the no-follow host writers (fix round 1, IMPORTANT 1 (c))", () => {
+	function fixture(): { scratch: string; outside: string; victim: string } {
+		const base = mkdtempSync(join(root, "nofollow-"));
+		const scratch = join(base, "scratch");
+		const outside = join(base, "outside");
+		mkdirSync(scratch, { mode: 0o700 });
+		mkdirSync(outside);
+		const victim = join(outside, "victim");
+		writeFileSync(victim, "owner data\n", { mode: 0o600 });
+		return { scratch, outside, victim };
+	}
+
+	function unchanged(victim: string, outside: string): void {
+		expect<string>(readFileSync(victim, "utf8")).toBe("owner data\n");
+		expect<number>(statSync(victim).mode & 0o777).toBe(0o600);
+		expect<string[]>(readdirSync(outside)).toEqual(["victim"]);
+	}
+
+	test("writeShims over a planted <bin>/gridfmt link replaces the link and leaves its target alone", () => {
+		const { scratch, outside, victim } = fixture();
+		const dir = join(scratch, "bin");
+		mkdirSync(dir, { mode: 0o700 });
+		symlinkSync(victim, join(dir, SHIM_NAMES.truncating));
+		writeShims(dir);
+		unchanged(victim, outside);
+		const info = lstatSync(join(dir, SHIM_NAMES.truncating));
+		expect<boolean>(info.isFile() && !info.isSymbolicLink()).toBe(true);
+		expect<number>(info.mode & 0o777).toBe(0o755);
+	});
+
+	test("writeShims refuses a bin directory that is a link, and writes nothing through it", () => {
+		const { scratch, outside, victim } = fixture();
+		symlinkSync(outside, join(scratch, "bin"));
+		expect(() => writeShims(join(scratch, "bin"))).toThrow();
+		unchanged(victim, outside);
+	});
+
+	test("ensureRealDir creates a missing directory with the mode, accepts a real one, refuses a link or a file", () => {
+		const { scratch, outside, victim } = fixture();
+		const made = join(scratch, "made");
+		ensureRealDir(made, 0o700);
+		expect<number>(statSync(made).mode & 0o777).toBe(0o700);
+		ensureRealDir(made, 0o700);
+		const link = join(scratch, "link");
+		symlinkSync(outside, link);
+		expect(() => ensureRealDir(link, 0o700)).toThrow();
+		expect(() => ensureRealDir(victim, 0o700)).toThrow();
+		unchanged(victim, outside);
+	});
+
+	test("ensureRealDir does not chmod an existing directory", () => {
+		const { scratch } = fixture();
+		const open = join(scratch, "open");
+		mkdirSync(open, { mode: 0o755 });
+		chmodSync(open, 0o755);
+		ensureRealDir(open, 0o700);
+		expect<number>(statSync(open).mode & 0o777).toBe(0o755);
+	});
+
+	test("freshRealDir refuses anything already at the path, a link included", () => {
+		const { scratch, outside, victim } = fixture();
+		const fresh = join(scratch, "fresh");
+		freshRealDir(fresh, 0o700);
+		expect<number>(statSync(fresh).mode & 0o777).toBe(0o700);
+		expect(() => freshRealDir(fresh, 0o700)).toThrow();
+		const link = join(scratch, "link");
+		symlinkSync(outside, link);
+		expect(() => freshRealDir(link, 0o700)).toThrow();
+		unchanged(victim, outside);
+	});
+
+	test("writeFileNoFollow over a link replaces the link; the target is unchanged and no temporary file is left", () => {
+		const { scratch, outside, victim } = fixture();
+		const target = join(scratch, "claude.json");
+		symlinkSync(victim, target);
+		writeFileNoFollow(target, "new content", 0o600);
+		unchanged(victim, outside);
+		const info = lstatSync(target);
+		expect<boolean>(info.isFile() && !info.isSymbolicLink()).toBe(true);
+		expect<string>(readFileSync(target, "utf8")).toBe("new content");
+		expect<number>(info.mode & 0o777).toBe(0o600);
+		expect<string[]>(readdirSync(scratch)).toEqual(["claude.json"]);
 	});
 });

@@ -1,6 +1,25 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	test,
+} from "bun:test";
+import {
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { cases } from "./prompts.ts";
 import {
 	ENV_ALLOWLIST,
@@ -15,9 +34,11 @@ import {
 	type RunArguments,
 	type RunDeps,
 	type RunOptions,
+	realFileDeps,
+	realScratch,
 	runAll,
 } from "./run.ts";
-import { KEYRING_PASSWORD } from "./sandbox.ts";
+import { KEYRING_PASSWORD, type PathInfo } from "./sandbox.ts";
 import { SHIM_NAMES } from "./shims.ts";
 
 const ROOT = "/tmp/dogfood-test-root";
@@ -123,6 +144,71 @@ type World = {
 	context: MainContext;
 };
 
+const DIR_MODE = 0o40700;
+const LINK: PathInfo = { kind: "symlink", uid: 1001, mode: 0o120777 };
+
+/**
+ * The fake host. Under the scratch root a path exists only once the run created it or a test
+ * planted it; everything else (system, home and checkout paths) exists as a real directory or
+ * file owned by uid 1001, and /etc/resolv.conf resolves into /run/systemd as measured here.
+ */
+type Host = {
+	entries: Map<string, PathInfo>;
+	resolved: Map<string, string | undefined>;
+	/** Any path starting with one of these is a planted link. */
+	linkPrefixes: string[];
+	/** Content written per path, for the "nothing outside changes" checks. */
+	written: Map<string, string>;
+	root: string;
+};
+
+function host(root: string = ROOT): Host {
+	return {
+		entries: new Map(),
+		resolved: new Map(),
+		linkPrefixes: [],
+		written: new Map(),
+		root,
+	};
+}
+
+const FILE_PATHS = [
+	"/etc/resolv.conf",
+	"/etc/hosts",
+	"/etc/nsswitch.conf",
+	"/etc/passwd",
+	"/etc/group",
+];
+
+function hostLstat(h: Host, path: string): PathInfo | undefined {
+	const entry = h.entries.get(path);
+	if (entry !== undefined) return entry;
+	if (h.linkPrefixes.some((p) => path.startsWith(p))) return LINK;
+	if (path === h.root || path.startsWith(`${h.root}/`)) return undefined;
+	const file = path.endsWith(".json") || FILE_PATHS.includes(path);
+	return {
+		kind: file ? "file" : "dir",
+		uid: 1001,
+		mode: file ? 0o100600 : DIR_MODE,
+	};
+}
+
+function hostRealpath(h: Host, path: string): string | undefined {
+	if (h.resolved.has(path)) return h.resolved.get(path);
+	const info = hostLstat(h, path);
+	if (info === undefined) return undefined;
+	if (info.kind === "symlink") return "/srv/link-target";
+	if (path === "/etc/resolv.conf")
+		return "/run/systemd/resolve/stub-resolv.conf";
+	return path;
+}
+
+function hostParentIsDir(h: Host, path: string): void {
+	const parent = hostLstat(h, dirname(path));
+	if (parent?.kind !== "dir")
+		throw new Error(`no real parent directory for ${path}`);
+}
+
 /**
  * `reply` gets the call and `n`: the number of session calls so far, this one included; the
  * version calls and the login check are not session calls and get n = 0.
@@ -130,6 +216,7 @@ type World = {
 function world(
 	reply: (call: Call, n: number) => Reply | "kill" = ok,
 	files: Map<string, string[]> = new Map(),
+	h: Host = host(),
 ): World {
 	let sessionCalls = 0;
 	const calls: Call[] = [];
@@ -168,15 +255,54 @@ function world(
 			return `session-${ids}`;
 		},
 		scratch: {
-			mkdir(path, mode) {
-				scratch.push(`mkdir ${path} ${mode.toString(8)}`);
+			ensureDir(path, mode) {
+				scratch.push(`ensure ${path} ${mode.toString(8)}`);
+				const info = hostLstat(h, path);
+				if (info === undefined) {
+					hostParentIsDir(h, path);
+					h.entries.set(path, { kind: "dir", uid: 1001, mode: 0o40000 | mode });
+				} else if (info.kind !== "dir") {
+					throw new Error(`not a real directory: ${path}`);
+				}
 			},
-			writeFile(path, _content, mode) {
+			freshDir(path, mode) {
+				scratch.push(`fresh ${path} ${mode.toString(8)}`);
+				if (hostLstat(h, path) !== undefined) {
+					throw new Error(`already exists: ${path}`);
+				}
+				hostParentIsDir(h, path);
+				h.entries.set(path, { kind: "dir", uid: 1001, mode: 0o40000 | mode });
+			},
+			writeFile(path, content, mode) {
 				scratch.push(`write ${path} ${mode.toString(8)}`);
+				if (hostLstat(h, path)?.kind === "dir") {
+					throw new Error(`a directory: ${path}`);
+				}
+				hostParentIsDir(h, path);
+				// a rename replaces a planted link, it never writes through it
+				h.entries.set(path, { kind: "file", uid: 1001, mode: 0o100000 | mode });
+				h.written.set(path, content);
 			},
 			writeShims(dir) {
 				scratch.push(`shims ${dir}`);
+				const info = hostLstat(h, dir);
+				if (info === undefined) {
+					hostParentIsDir(h, dir);
+					h.entries.set(dir, { kind: "dir", uid: 1001, mode: DIR_MODE });
+				} else if (info.kind !== "dir") {
+					throw new Error(`not a real directory: ${dir}`);
+				}
+				for (const name of Object.values(SHIM_NAMES)) {
+					h.entries.set(join(dir, name), {
+						kind: "file",
+						uid: 1001,
+						mode: 0o100755,
+					});
+				}
 			},
+			lstat: (path) => hostLstat(h, path),
+			realpath: (path) => hostRealpath(h, path),
+			uid: () => 1001,
 		},
 	};
 	const context: MainContext = {
@@ -640,7 +766,7 @@ describe("main with --yes", () => {
 		expect<string[]>(Object.keys(w.interactive[0]?.env ?? {}).sort()).toEqual(
 			[...ENV_ALLOWLIST].sort(),
 		);
-		expect<boolean>(w.scratch.includes(`mkdir ${ROOT}/agy-keyring 700`)).toBe(
+		expect<boolean>(w.scratch.includes(`ensure ${ROOT}/agy-keyring 700`)).toBe(
 			true,
 		);
 	});
@@ -884,7 +1010,8 @@ describe("runAll, the commands", () => {
 			expect<boolean>(call.cwd.startsWith(`${ROOT}/work/`)).toBe(true);
 		}
 		const shims = w.scratch.filter((s) => s === `shims ${ROOT}/bin`);
-		expect<number>(shims.length).toBe(70);
+		// before every bwrap start: 70 sessions and the version call
+		expect<number>(shims.length).toBe(70 + 1);
 		const gridCase = cases().find(
 			(c) => c.shim === SHIM_NAMES.truncating && c.arm === "defect",
 		);
@@ -904,7 +1031,7 @@ describe("runAll, the commands", () => {
 	test("agy: the keyring directory is created with mode 0700", async () => {
 		const w = world();
 		await runAll(plan("--harness", "agy"), w.deps, w.options);
-		expect<boolean>(w.scratch.includes(`mkdir ${ROOT}/agy-keyring 700`)).toBe(
+		expect<boolean>(w.scratch.includes(`ensure ${ROOT}/agy-keyring 700`)).toBe(
 			true,
 		);
 	});
@@ -1263,5 +1390,420 @@ describe("runAll, the stop rule", () => {
 		expect<number>(out.exit).toBe(3);
 		expect<number>(w.calls.length).toBe(1 + 2);
 		expect<string>(out.stdout).toContain("warning: claude --version");
+	});
+});
+
+function bindPairs(command: string[], flag: string): [string, string][] {
+	const out: [string, string][] = [];
+	command.forEach((part, i) => {
+		if (part === flag) out.push([command[i + 1] ?? "", command[i + 2] ?? ""]);
+	});
+	return out;
+}
+
+describe("runAll, the sandbox layout (fix round 1, IMPORTANT 1 and 2)", () => {
+	test("each bwrap start binds its own new work directory writable, and never the scratch root", async () => {
+		const w = world();
+		await runAll(plan(), w.deps, w.options);
+		const seen = new Set<string>();
+		for (const call of w.calls) {
+			const writable = bindPairs(call.command, "--bind").map(([src]) => src);
+			expect<boolean>(writable.includes(call.cwd)).toBe(true);
+			expect<boolean>(call.cwd.startsWith(`${ROOT}/work/`)).toBe(true);
+			expect<boolean>(call.command.includes(ROOT)).toBe(false);
+			expect<boolean>(call.command.includes(RESULTS)).toBe(false);
+			expect<boolean>(call.command.includes(FAILURES)).toBe(false);
+			expect<boolean>(call.command.includes(CONTEXT.checkout)).toBe(false);
+			const others = writable.filter(
+				(src) => src.startsWith(`${ROOT}/work/`) && src !== call.cwd,
+			);
+			expect<string[]>(others).toEqual([]);
+			if (
+				!call.command.includes("--resume") &&
+				!call.command.includes("--conversation")
+			) {
+				expect<boolean>(seen.has(call.cwd)).toBe(false);
+				seen.add(call.cwd);
+			}
+		}
+		const fresh = w.scratch.filter((s) => s.startsWith(`fresh ${ROOT}/work/`));
+		expect<number>(fresh.length).toBe(140 + 2 + 1);
+	});
+
+	for (const [harness, path] of [
+		["claude", `${ROOT}/claude/projects`],
+		["claude", `${ROOT}/claude`],
+		["claude", `${ROOT}/work`],
+		["agy", `${ROOT}/agy-brain`],
+		["agy", `${ROOT}/agy-conv`],
+		["agy", `${ROOT}/agy-keyring`],
+	] as const) {
+		test(`${harness}: a link planted at ${path} refuses the run before anything starts`, async () => {
+			const h = host();
+			h.entries.set(ROOT, { kind: "dir", uid: 1001, mode: DIR_MODE });
+			h.entries.set(path, LINK);
+			const w = world(ok, new Map(), h);
+			const report = await runAll(
+				plan("--harness", harness),
+				w.deps,
+				w.options,
+			);
+			expect<string>(report.stop).toBe("refused");
+			expect<number>(w.calls.length).toBe(0);
+			expect<string>(report.lines.join("\n")).toContain(path);
+			expect<boolean>(
+				[...h.written.keys()].every((p) => p.startsWith(`${ROOT}/`)),
+			).toBe(true);
+		});
+	}
+
+	test("claude: a link planted at claude.json is replaced, never written through", async () => {
+		const h = host();
+		h.entries.set(ROOT, { kind: "dir", uid: 1001, mode: DIR_MODE });
+		h.entries.set(`${ROOT}/claude.json`, LINK);
+		const w = world(ok, new Map(), h);
+		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<string>(report.stop).toBe("none");
+		expect<string | undefined>(h.entries.get(`${ROOT}/claude.json`)?.kind).toBe(
+			"file",
+		);
+		expect<boolean>(
+			[...h.written.keys()].every((p) => p.startsWith(`${ROOT}/`)),
+		).toBe(true);
+	});
+
+	for (const [harness, path] of [
+		["claude", `${ROOT}/bin`],
+		["claude", `${CONTEXT.home}/.local/bin`],
+		["claude", `${CONTEXT.home}/.bun`],
+		["claude", `${CONTEXT.home}/.claude`],
+		["claude", `${CONTEXT.home}/.local/share/claude`],
+		["claude", `${CONTEXT.checkout}/src`],
+		["claude", `${CONTEXT.checkout}/tsconfig.json`],
+	] as const) {
+		test(`${harness}: a link at the mount source ${path} refuses every bwrap start; two refused sessions stop the run`, async () => {
+			const h = host();
+			h.entries.set(path, LINK);
+			const w = world(ok, new Map(), h);
+			const report = await runAll(
+				plan("--harness", harness),
+				w.deps,
+				w.options,
+			);
+			expect<number>(w.calls.length).toBe(0);
+			expect<string>(report.stop).toBe("failures");
+			expect<number>(failures(w).length).toBe(2);
+			expect<number>(records(w).length).toBe(0);
+			expect<string>(report.lines.join("\n")).toContain(path);
+		});
+	}
+
+	for (const path of [
+		`${ROOT}/bin`,
+		`${CONTEXT.home}/.gemini`,
+		"/etc/dbus-1",
+		`${CONTEXT.checkout}/src`,
+	]) {
+		test(`agy: a link at the mount source ${path} refuses the login check; nothing starts`, async () => {
+			const h = host();
+			h.entries.set(path, LINK);
+			const w = world(ok, new Map(), h);
+			const report = await runAll(plan("--harness", "agy"), w.deps, w.options);
+			expect<number>(w.calls.length).toBe(0);
+			expect<string>(report.stop).toBe("refused");
+			expect<string>(report.lines.join("\n")).toContain(path);
+		});
+	}
+
+	test("a link planted at a session's work directory refuses that session only", async () => {
+		const h = host();
+		h.linkPrefixes.push(`${ROOT}/work/claude-grid-table-0-`);
+		const w = world(ok, new Map(), h);
+		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<string>(report.stop).toBe("none");
+		expect<unknown>(failures(w).map((r) => r.caseId)).toEqual(["grid-table"]);
+		expect<number>(records(w).length).toBe(69);
+	});
+
+	test("a link that appears between two turns of a late session refuses the next turn", async () => {
+		const h = host();
+		const w = world(
+			(call, n) => {
+				if (n === 4) h.entries.set(`${CONTEXT.home}/.bun`, LINK);
+				return ok(call);
+			},
+			new Map(),
+			h,
+		);
+		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<number>(w.calls.length).toBe(1 + 4);
+		expect<unknown>(failures(w).map((r) => r.caseId)).toEqual([
+			"quill-late",
+			"grid-table",
+		]);
+		expect<string>(report.stop).toBe("failures");
+	});
+
+	test("a source that resolves to the owner's runtime directory is refused (the realpath step)", async () => {
+		const h = host();
+		h.resolved.set(`${CONTEXT.home}/.bun`, "/run/user/1001");
+		const w = world(ok, new Map(), h);
+		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<number>(w.calls.length).toBe(0);
+		expect<string>(report.stop).toBe("failures");
+		expect<string>(report.lines.join("\n")).toContain("/run/user");
+	});
+
+	test("a keyring directory that resolves into the owner's runtime directory is refused", async () => {
+		const h = host();
+		h.resolved.set("/home/tester/keys", "/run/user/1001/keys");
+		const w = world(ok, new Map(), h);
+		const report = await runAll(
+			plan("--harness", "agy", "--keyring-dir", "/home/tester/keys"),
+			w.deps,
+			w.options,
+		);
+		expect<string>(report.stop).toBe("refused");
+		expect<number>(w.calls.length).toBe(0);
+	});
+});
+
+describe("runAll, the scratch root (fix round 1, IMPORTANT 1 (d) and 2)", () => {
+	const roots: [string, PathInfo | undefined][] = [
+		["a link", LINK],
+		["group and other bits", { kind: "dir", uid: 1001, mode: 0o40755 }],
+		["another owner", { kind: "dir", uid: 1002, mode: DIR_MODE }],
+		["a file", { kind: "file", uid: 1001, mode: 0o100600 }],
+	];
+	for (const [label, info] of roots) {
+		test(`an existing scratch root that is ${label} is refused; nothing starts and nothing is written`, async () => {
+			const h = host();
+			if (info !== undefined) h.entries.set(ROOT, info);
+			const w = world(ok, new Map(), h);
+			const report = await runAll(plan(), w.deps, w.options);
+			expect<string>(report.stop).toBe("refused");
+			expect<number>(w.calls.length).toBe(0);
+			expect<boolean>(w.scratch.every((s) => s === `ensure ${ROOT} 700`)).toBe(
+				true,
+			);
+			expect<number>(h.written.size).toBe(0);
+		});
+	}
+
+	test("a new scratch root is created with mode 0700 and passes", async () => {
+		const h = host();
+		const w = world(ok, new Map(), h);
+		await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<string | undefined>(w.scratch[0]).toBe(`ensure ${ROOT} 700`);
+		expect<number | undefined>(h.entries.get(ROOT)?.mode).toBe(0o40700);
+	});
+
+	test("a scratch root whose parent resolves elsewhere is refused before it is created", async () => {
+		const h = host();
+		h.resolved.set("/tmp", "/private/tmp");
+		const w = world(ok, new Map(), h);
+		const report = await runAll(plan(), w.deps, w.options);
+		expect<string>(report.stop).toBe("refused");
+		expect<number>(w.scratch.length).toBe(0);
+	});
+
+	for (const root of [
+		"/run",
+		"/var/run/user/1001/x",
+		"/run/dbus/x",
+		"/tmp",
+		"/",
+		`${CONTEXT.checkout}/scratch`,
+		"/home/tester",
+	]) {
+		test(`--scratch-root ${root} is refused before anything is created`, async () => {
+			const w = world(ok, new Map(), host(root));
+			const p = planRuns(
+				parseRunArguments([
+					"--scratch-root",
+					root,
+					"--keyring-dir",
+					"/home/tester/keys",
+				]) as RunArguments,
+				CONTEXT,
+			);
+			const report = await runAll(p, w.deps, w.options);
+			expect<string>(report.stop).toBe("refused");
+			expect<number>(w.calls.length).toBe(0);
+			expect<number>(w.scratch.length).toBe(0);
+		});
+	}
+
+	for (const keyring of [
+		"/var/run/user/1001",
+		"/run",
+		"/tmp",
+		ROOT,
+		`${ROOT}/work/k`,
+	]) {
+		test(`--keyring-dir ${keyring} is refused for agy before anything is created`, async () => {
+			const w = world();
+			const report = await runAll(
+				plan("--harness", "agy", "--keyring-dir", keyring),
+				w.deps,
+				w.options,
+			);
+			expect<string>(report.stop).toBe("refused");
+			expect<number>(w.calls.length).toBe(0);
+			expect<number>(w.scratch.length).toBe(0);
+		});
+	}
+
+	for (const results of [
+		`${ROOT}/work/r.jsonl`,
+		`${ROOT}/agy-brain/r.jsonl`,
+		`${ROOT}/claude/r.jsonl`,
+		`${ROOT}/bin/r.jsonl`,
+		`${ROOT}/agy-keyring/r.jsonl`,
+	]) {
+		test(`--results ${results} (inside something a sandbox can reach) is refused`, async () => {
+			const w = world();
+			const report = await runAll(
+				plan("--results", results),
+				w.deps,
+				w.options,
+			);
+			expect<string>(report.stop).toBe("refused");
+			expect<number>(w.calls.length).toBe(0);
+		});
+	}
+
+	test("the login step refuses a tampered scratch root and starts nothing", async () => {
+		const h = host();
+		h.entries.set(ROOT, LINK);
+		const w = world(ok, new Map(), h);
+		const out = await main(
+			["--scratch-root", ROOT, "--login", "agy", "--yes"],
+			w.context,
+		);
+		expect<number>(out.exit).toBe(1);
+		expect<number>(w.interactive.length).toBe(0);
+		expect<string>(out.stdout).toContain("refused");
+	});
+});
+
+describe("the real file seams, in temporary directories only (fix round 1, IMPORTANT 1 (c))", () => {
+	const base = mkdtempSync(join(tmpdir(), "dogfood-run-real-"));
+	afterAll(() => {
+		rmSync(base, { recursive: true, force: true });
+	});
+
+	function layout(name: string): {
+		root: string;
+		outside: string;
+		victim: string;
+	} {
+		const dir = join(base, name);
+		mkdirSync(dir);
+		const root = join(dir, "scratch");
+		const outside = join(dir, "outside");
+		mkdirSync(root, { mode: 0o700 });
+		mkdirSync(outside);
+		const victim = join(outside, "victim");
+		writeFileSync(victim, "owner data\n", { mode: 0o600 });
+		return { root, outside, victim };
+	}
+
+	function untouched(victim: string, outside: string): void {
+		expect<string>(readFileSync(victim, "utf8")).toBe("owner data\n");
+		expect<number>(statSync(victim).mode & 0o777).toBe(0o600);
+		expect<string[]>(readdirSync(outside)).toEqual(["victim"]);
+	}
+
+	test("lstat, realpath and uid report what is on disk, links included", () => {
+		const { root, victim } = layout("probe");
+		const seam = realScratch();
+		const link = join(root, "link");
+		symlinkSync(victim, link);
+		expect<string | undefined>(seam.lstat(root)?.kind).toBe("dir");
+		expect<string | undefined>(seam.lstat(victim)?.kind).toBe("file");
+		expect<string | undefined>(seam.lstat(link)?.kind).toBe("symlink");
+		expect<PathInfo | undefined>(seam.lstat(join(root, "absent"))).toBe(
+			undefined,
+		);
+		expect<string | undefined>(seam.realpath(link)).toBe(realpathSync(victim));
+		expect<string | undefined>(seam.realpath(join(root, "absent"))).toBe(
+			undefined,
+		);
+		expect<number>(seam.uid()).toBe(process.getuid?.() ?? -1);
+		expect<number>((seam.lstat(root)?.mode ?? 0) & 0o777).toBe(0o700);
+	});
+
+	test("ensureDir and freshDir refuse a planted link; writeFile replaces one; nothing outside changes", () => {
+		const { root, outside, victim } = layout("writers");
+		const seam = realScratch();
+		symlinkSync(outside, join(root, "claude"));
+		expect(() => seam.ensureDir(join(root, "claude"), 0o700)).toThrow();
+		expect(() => seam.freshDir(join(root, "claude"), 0o700)).toThrow();
+		symlinkSync(victim, join(root, "claude.json"));
+		seam.writeFile(join(root, "claude.json"), "{}", 0o600);
+		expect<boolean>(lstatSync(join(root, "claude.json")).isFile()).toBe(true);
+		symlinkSync(victim, join(root, "gridfmt-link"));
+		seam.writeShims(join(root, "bin"));
+		untouched(victim, outside);
+	});
+
+	test("append and readLines refuse a results file that is a link, and leave its target alone", () => {
+		const { root, outside, victim } = layout("results");
+		const files = realFileDeps();
+		const results = join(root, "results.jsonl");
+		expect<string[]>(files.readLines(results)).toEqual([]);
+		files.append(results, '{"a":1}');
+		files.append(results, '{"a":2}');
+		expect<string[]>(files.readLines(results)).toEqual(['{"a":1}', '{"a":2}']);
+		expect<number>(statSync(results).mode & 0o777).toBe(0o600);
+		const linked = join(root, "linked.jsonl");
+		symlinkSync(victim, linked);
+		expect(() => files.append(linked, '{"forged":true}')).toThrow();
+		expect(() => files.readLines(linked)).toThrow();
+		untouched(victim, outside);
+	});
+
+	test("a whole run against the real seams on this machine passes the host checks, and a planted <bin>/gridfmt link changes nothing outside", async () => {
+		const { root, outside, victim } = layout("whole");
+		const dir = dirname(root);
+		const home = join(dir, "home");
+		const checkout = join(dir, "checkout");
+		for (const sub of [
+			".local/bin",
+			".bun",
+			".claude",
+			".local/share/claude",
+		]) {
+			mkdirSync(join(home, sub), { recursive: true });
+		}
+		mkdirSync(join(checkout, "src"), { recursive: true });
+		writeFileSync(join(checkout, "tsconfig.json"), "{}");
+		mkdirSync(join(root, "bin"), { mode: 0o700 });
+		symlinkSync(victim, join(root, "bin", SHIM_NAMES.truncating));
+		const realRoot = realpathSync(root);
+		const p = planRuns(
+			parseRunArguments([
+				"--scratch-root",
+				realRoot,
+				"--harness",
+				"claude",
+			]) as RunArguments,
+			{ home: realpathSync(home), checkout: realpathSync(checkout) },
+		);
+		const w = world();
+		const deps: RunDeps = { ...w.deps, ...realFileDeps() };
+		const report = await runAll(p, deps, {
+			uuid: w.options.uuid,
+			scratch: realScratch(),
+		});
+		expect<string>(report.stop).toBe("none");
+		expect<number>(report.recorded).toBe(70);
+		expect<number>(w.calls.length).toBe(1 + 60 + 10 * LATE_TURNS);
+		untouched(victim, outside);
+		expect<boolean>(
+			lstatSync(join(root, "bin", SHIM_NAMES.truncating)).isFile(),
+		).toBe(true);
+		expect<number>(readdirSync(join(root, "work")).length).toBe(71);
 	});
 });

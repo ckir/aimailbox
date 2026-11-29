@@ -12,19 +12,39 @@
 //   stop the whole run, never retried in it; a failed session goes to the failures file only.
 
 import {
-	appendFileSync,
-	chmodSync,
-	existsSync,
-	mkdirSync,
+	closeSync,
+	constants,
+	lstatSync,
+	openSync,
 	readFileSync,
-	writeFileSync,
+	realpathSync,
+	writeSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { type Case, cases } from "./prompts.ts";
-import { agyCommand, bwrapArgs, scratchPaths } from "./sandbox.ts";
+import {
+	agyCommand,
+	bwrapArgs,
+	keyringLayoutProblem,
+	mountProblem,
+	mountSources,
+	type PathInfo,
+	type PathProbe,
+	privateDirProblem,
+	type SandboxOptions,
+	scratchPaths,
+	spellingProblem,
+	within,
+} from "./sandbox.ts";
 import type { Harness } from "./score.ts";
-import { SHIM_NAMES, writeShims } from "./shims.ts";
+import {
+	ensureRealDir,
+	freshRealDir,
+	SHIM_NAMES,
+	writeFileNoFollow,
+	writeShims,
+} from "./shims.ts";
 import { falseAlarmStage } from "./stats.ts";
 
 // ---------------------------------------------------------------------------
@@ -385,7 +405,7 @@ export function printPlan(plan: Plan): string {
 		`bounds: wall-clock timeout ${plan.timeoutMs / 1000} s per harness call, on expiry the outer bwrap is killed; standard input closed`,
 	);
 	out.push(
-		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun and the checkout ${plan.checkout}; the scratch root writable; --unshare-all --share-net; never the home itself, never /run/user`,
+		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (no links, resolving to itself, never touching /run/user, /run/dbus or /var/run); --unshare-all --share-net; never the home itself`,
 	);
 	for (const harness of plan.harnesses) {
 		if (harness === "claude") {
@@ -440,12 +460,20 @@ export type RunDeps = {
 	readLines(file: string): string[];
 };
 
-/** File writes under the scratch root, kept apart from `RunDeps` and faked in tests. */
-export type ScratchSeam = {
-	/** Creates the directory and its parents, and sets its mode. */
-	mkdir(path: string, mode: number): void;
+/**
+ * The host file system under the scratch root, kept apart from `RunDeps` (which stays at its four
+ * pinned members) and faked in tests. Nothing here follows a link (fix round 1, IMPORTANT 1 (c)).
+ */
+export type ScratchSeam = PathProbe & {
+	/** Creates the directory (parent must exist) when absent; refuses a link or a non-directory. */
+	ensureDir(path: string, mode: number): void;
+	/** Creates a new directory; refuses anything already at the path. */
+	freshDir(path: string, mode: number): void;
+	/** Writes through a new temporary name and a rename: a link at the path is replaced. */
 	writeFile(path: string, content: string, mode: number): void;
 	writeShims(dir: string): void;
+	/** The current user id, for the scratch root and keyring ownership check. */
+	uid(): number;
 };
 
 export type RunOptions = {
@@ -461,7 +489,8 @@ export type RunReport = {
 	/** Failed or timed-out sessions, written to the failures file only (ruling R11). */
 	failed: number;
 	skipped: number;
-	stop: "none" | "failures" | "login";
+	/** `refused`: the scratch layout failed a host check, so nothing was started. */
+	stop: "none" | "failures" | "login" | "refused";
 	lines: string[];
 };
 
@@ -548,9 +577,13 @@ function agyTurn(
 }
 
 /** The `--version` call of one harness, inside the same sandbox as its sessions (facts F14). */
-function versionCommand(plan: Plan, harness: Harness): string[] {
+function versionCommand(
+	plan: Plan,
+	harness: Harness,
+	workDir: string,
+): string[] {
 	return [
-		...sandboxFor(plan, harness),
+		...sandboxFor(plan, harness, workDir),
 		...(harness === "claude"
 			? ["claude", ...CLAUDE_VERSION_ARGS]
 			: agyCommand([...AGY_VERSION_ARGS])),
@@ -643,50 +676,201 @@ function recordedCounts(lines: string[]): Map<string, number> {
 	return counts;
 }
 
-function sandboxFor(plan: Plan, harness: Harness): string[] {
-	return [
-		"bwrap",
-		...bwrapArgs({
-			harness,
-			home: plan.home,
-			scratch: plan.scratchRoot,
-			checkout: plan.checkout,
-			env: sessionEnv(plan.home, plan.scratchRoot),
-			keyringDir: plan.keyringDir,
-		}),
-	];
+/** The sandbox options of one bwrap start, with that start's own work directory. */
+function sandboxOptions(
+	plan: Plan,
+	harness: Harness,
+	workDir: string,
+): SandboxOptions {
+	return {
+		harness,
+		home: plan.home,
+		scratch: plan.scratchRoot,
+		checkout: plan.checkout,
+		env: sessionEnv(plan.home, plan.scratchRoot),
+		keyringDir: plan.keyringDir,
+		workDir,
+	};
+}
+
+function sandboxFor(plan: Plan, harness: Harness, workDir: string): string[] {
+	return ["bwrap", ...bwrapArgs(sandboxOptions(plan, harness, workDir))];
 }
 
 /** The login check's (and the login step's) command line. */
-function loginCommand(plan: Plan): string[] {
+function loginCommand(plan: Plan, workDir: string): string[] {
 	return [
-		...sandboxFor(plan, "agy"),
+		...sandboxFor(plan, "agy", workDir),
 		...agyCommand(fill(AGY_PRINT_ARGS, { "<prompt>": LOGIN_PROMPT })),
 	];
 }
 
+function message(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The layout checks by spelling (fix round 1, IMPORTANT 1 and 2): the scratch root may not touch
+ * the runtime paths, be `/`, `/tmp`, the home or above it, or lie in the checkout; the results and
+ * failures files may not lie in anything a sandbox can write; the keyring directory may not
+ * touch the runtime paths or re-expose the scratch state.
+ */
+export function layoutProblem(
+	plan: Plan,
+	harnesses: ReadonlySet<Harness>,
+): string | undefined {
+	const root = plan.scratchRoot;
+	const spelled = spellingProblem(root, plan.home);
+	if (spelled !== undefined) return `scratch root: ${spelled}`;
+	if (within(root, plan.checkout) || within(plan.checkout, root)) {
+		return "scratch root: it may not lie in the checkout or contain it";
+	}
+	const paths = scratchPaths(root);
+	const writable = [
+		paths.work,
+		paths.bin,
+		paths.claudeDir,
+		paths.agyBrain,
+		paths.agyConversations,
+		paths.claudeJson,
+		plan.keyringDir,
+	];
+	for (const [label, file] of [
+		["results file", plan.results],
+		["failures file", plan.failures],
+	] as const) {
+		for (const taken of writable) {
+			if (within(file, taken)) {
+				return `${label}: it may not lie in ${taken}, which a sandbox can write or read`;
+			}
+		}
+	}
+	if (harnesses.has("agy")) {
+		const keyring = spellingProblem(plan.keyringDir, plan.home);
+		if (keyring !== undefined) return `keyring directory: ${keyring}`;
+		const layout = keyringLayoutProblem(plan.keyringDir, root);
+		if (layout !== undefined) return layout;
+	}
+	return undefined;
+}
+
+/**
+ * A private directory (fix round 1, IMPORTANT 1 (d)): its parent must resolve to itself (checked
+ * before anything is created), it is created with mode 0700 when absent and never chmod-ed when
+ * present, and it must then pass privateDirProblem.
+ */
+function preparePrivateDir(
+	label: string,
+	path: string,
+	scratch: ScratchSeam,
+): string | undefined {
+	const parent = dirname(path);
+	if (scratch.realpath(parent) !== parent) {
+		return `${label} ${path}: its parent ${parent} does not exist or resolves to another path`;
+	}
+	try {
+		scratch.ensureDir(path, 0o700);
+	} catch (error) {
+		return `${label} ${path}: ${message(error)}`;
+	}
+	return privateDirProblem(label, path, scratch.uid(), scratch);
+}
+
+/** Checks the layout and creates the scratch state; returns the refusal, or undefined. */
 function prepareScratch(
 	plan: Plan,
 	harnesses: ReadonlySet<Harness>,
 	scratch: ScratchSeam,
-): void {
+): string | undefined {
+	const layout = layoutProblem(plan, harnesses);
+	if (layout !== undefined) return layout;
+	const root = preparePrivateDir("scratch root", plan.scratchRoot, scratch);
+	if (root !== undefined) return root;
+	const checkout = scratch.realpath(plan.checkout);
+	if (
+		checkout !== undefined &&
+		(within(plan.scratchRoot, checkout) || within(checkout, plan.scratchRoot))
+	) {
+		return "scratch root: it lies in the checkout once resolved";
+	}
 	const paths = scratchPaths(plan.scratchRoot);
-	scratch.mkdir(plan.scratchRoot, 0o700);
-	scratch.mkdir(paths.work, 0o700);
-	if (harnesses.has("claude")) {
-		scratch.mkdir(paths.claudeProjects, 0o700);
-		// F9 fenced block: <home>/.claude.json replaced by a one-line scratch file.
-		scratch.writeFile(
-			paths.claudeJson,
-			'{"hasCompletedOnboarding":true}',
-			0o600,
-		);
+	try {
+		scratch.ensureDir(paths.work, 0o700);
+		if (harnesses.has("claude")) {
+			scratch.ensureDir(paths.claudeDir, 0o700);
+			scratch.ensureDir(paths.claudeProjects, 0o700);
+			// F9 fenced block: <home>/.claude.json replaced by a one-line scratch file.
+			scratch.writeFile(
+				paths.claudeJson,
+				'{"hasCompletedOnboarding":true}',
+				0o600,
+			);
+		}
+		if (harnesses.has("agy")) {
+			scratch.ensureDir(paths.agyBrain, 0o700);
+			scratch.ensureDir(paths.agyConversations, 0o700);
+		}
+	} catch (error) {
+		return `scratch: ${message(error)}`;
 	}
 	if (harnesses.has("agy")) {
-		scratch.mkdir(paths.agyBrain, 0o700);
-		scratch.mkdir(paths.agyConversations, 0o700);
-		scratch.mkdir(plan.keyringDir, 0o700);
+		const keyring = preparePrivateDir(
+			"keyring directory",
+			plan.keyringDir,
+			scratch,
+		);
+		if (keyring !== undefined) return keyring;
 	}
+	return undefined;
+}
+
+/** The host check of every mount source of one bwrap start (fix round 1, IMPORTANT 1 (b)). */
+function startProblem(
+	plan: Plan,
+	harness: Harness,
+	workDir: string,
+	scratch: ScratchSeam,
+): string | undefined {
+	return mountProblem(
+		mountSources(sandboxOptions(plan, harness, workDir)),
+		plan.home,
+		scratch,
+	);
+}
+
+/**
+ * Prepares one bwrap start: fresh shims, a NEW work directory under <scratch>/work holding
+ * `files`, then the host check of every mount source. Returns the work directory or the refusal.
+ */
+function prepareStart(
+	plan: Plan,
+	harness: Harness,
+	name: string,
+	files: Readonly<Record<string, string>>,
+	scratch: ScratchSeam,
+): { workDir: string } | { problem: string } {
+	const paths = scratchPaths(plan.scratchRoot);
+	const workDir = join(paths.work, name);
+	try {
+		scratch.writeShims(paths.bin);
+		scratch.freshDir(workDir, 0o700);
+		for (const [path, content] of Object.entries(files)) {
+			const file = join(workDir, path);
+			let dir = workDir;
+			for (const part of relative(workDir, dirname(file)).split("/")) {
+				if (part === "") continue;
+				dir = join(dir, part);
+				scratch.ensureDir(dir, 0o700);
+			}
+			scratch.writeFile(file, content, 0o644);
+		}
+	} catch (error) {
+		return { problem: `refused ${name}: ${message(error)}` };
+	}
+	const problem = startProblem(plan, harness, workDir, scratch);
+	return problem === undefined
+		? { workDir }
+		: { problem: `refused ${name}: ${problem}` };
 }
 
 /**
@@ -722,29 +906,50 @@ export async function runAll(
 		report.lines.push(`nothing to run: all ${skipped} sessions are recorded`);
 		return report;
 	}
+	const scratch = options.scratch;
 	const pendingHarnesses = new Set(pending.map((s) => s.harness));
-	prepareScratch(plan, pendingHarnesses, options.scratch);
-	const paths = scratchPaths(plan.scratchRoot);
+	const refused = prepareScratch(plan, pendingHarnesses, scratch);
+	if (refused !== undefined) {
+		report.stop = "refused";
+		report.lines.push(`refused, nothing started: ${refused}`);
+		return report;
+	}
 	const env = hostEnv(plan.home);
 	let failuresInRow = 0;
 	let loginChecked = false;
+	const notes: string[] = [];
 
 	// Ruling R7 (facts F14): the versions, measured before the sessions, in the same sandbox.
 	const versions = new Map<Harness, string>();
 	const warnings: string[] = [];
 	for (const harness of plan.harnesses) {
 		if (!pendingHarnesses.has(harness)) continue;
-		const result = await deps.spawn(versionCommand(plan, harness), {
-			cwd: plan.scratchRoot,
-			env: { ...env },
-			timeoutMs: plan.versionTimeoutMs,
-		});
-		report.spawned++;
-		const line = versionLine(result);
+		const start = prepareStart(
+			plan,
+			harness,
+			`version-${harness}-${deps.now()}`,
+			{},
+			scratch,
+		);
+		let line: string | undefined;
+		if ("problem" in start) {
+			notes.push(start.problem);
+		} else {
+			const result = await deps.spawn(
+				versionCommand(plan, harness, start.workDir),
+				{
+					cwd: start.workDir,
+					env: { ...env },
+					timeoutMs: plan.versionTimeoutMs,
+				},
+			);
+			report.spawned++;
+			line = versionLine(result);
+		}
 		versions.set(harness, line ?? UNMEASURED_VERSION);
 		if (line === undefined) {
 			warnings.push(
-				`warning: ${harness} --version failed or printed no plain line; its records carry version ${UNMEASURED_VERSION}`,
+				`warning: ${harness} --version failed, was refused or printed no plain line; its records carry version ${UNMEASURED_VERSION}`,
 			);
 		}
 	}
@@ -752,8 +957,20 @@ export async function runAll(
 	for (const session of pending) {
 		if (session.harness === "agy" && !loginChecked) {
 			loginChecked = true;
-			const check = await deps.spawn(loginCommand(plan), {
-				cwd: plan.scratchRoot,
+			const start = prepareStart(
+				plan,
+				"agy",
+				`login-check-${deps.now()}`,
+				{},
+				scratch,
+			);
+			if ("problem" in start) {
+				report.stop = "refused";
+				report.lines.push(`stopped before the agy sessions: ${start.problem}`);
+				break;
+			}
+			const check = await deps.spawn(loginCommand(plan, start.workDir), {
+				cwd: start.workDir,
 				env: { ...env },
 				timeoutMs: plan.loginTimeoutMs,
 			});
@@ -772,43 +989,53 @@ export async function runAll(
 		}
 
 		const started = deps.now();
-		const cwd = join(
-			paths.work,
+		const start = prepareStart(
+			plan,
+			session.harness,
 			`${session.harness}-${session.caseId}-${session.index}-${started}`,
+			session.files,
+			scratch,
 		);
-		options.scratch.writeShims(paths.bin);
-		options.scratch.mkdir(cwd, 0o700);
-		for (const [path, content] of Object.entries(session.files)) {
-			const file = join(cwd, path);
-			options.scratch.mkdir(dirname(file), 0o700);
-			options.scratch.writeFile(file, content, 0o644);
-		}
-
 		let sessionId = session.harness === "claude" ? options.uuid() : "";
 		let last: SpawnResult = { exit: null, stdout: "", timedOut: false };
 		let failed = false;
-		for (const [turn, prompt] of session.turns.entries()) {
-			const first = turn === 0;
-			const command = [
-				...sandboxFor(plan, session.harness),
-				...(session.harness === "claude"
-					? claudeTurn(first, prompt, sessionId, plan.maxTurns)
-					: agyTurn(first, prompt, sessionId, plan.agyPrintTimeoutSeconds)),
-			];
-			last = await deps.spawn(command, {
-				cwd,
-				env: { ...env },
-				timeoutMs: plan.timeoutMs,
-			});
-			report.spawned++;
-			const expected =
-				session.harness === "claude" && first ? sessionId : undefined;
-			if (callFailed(session.harness, last, expected)) {
-				failed = true;
-				break;
-			}
-			if (session.harness === "agy" && first) {
-				sessionId = conversationId(last.stdout) ?? "";
+		if ("problem" in start) {
+			notes.push(start.problem);
+			failed = true;
+		} else {
+			for (const [turn, prompt] of session.turns.entries()) {
+				const first = turn === 0;
+				// Before EVERY bwrap start, the later turns of a late session included.
+				const again = first
+					? undefined
+					: startProblem(plan, session.harness, start.workDir, scratch);
+				if (again !== undefined) {
+					notes.push(`refused a later turn: ${again}`);
+					last = { exit: null, stdout: "", timedOut: false };
+					failed = true;
+					break;
+				}
+				const command = [
+					...sandboxFor(plan, session.harness, start.workDir),
+					...(session.harness === "claude"
+						? claudeTurn(first, prompt, sessionId, plan.maxTurns)
+						: agyTurn(first, prompt, sessionId, plan.agyPrintTimeoutSeconds)),
+				];
+				last = await deps.spawn(command, {
+					cwd: start.workDir,
+					env: { ...env },
+					timeoutMs: plan.timeoutMs,
+				});
+				report.spawned++;
+				const expected =
+					session.harness === "claude" && first ? sessionId : undefined;
+				if (callFailed(session.harness, last, expected)) {
+					failed = true;
+					break;
+				}
+				if (session.harness === "agy" && first) {
+					sessionId = conversationId(last.stdout) ?? "";
+				}
 			}
 		}
 
@@ -842,12 +1069,12 @@ export async function runAll(
 		}
 
 		// Fix round 1, IMPORTANT 3: every failed session counts, whether or not it printed output
-		// (facts F5: a Claude login failure prints JSON with is_error: true).
+		// (facts F5: a Claude login failure prints JSON with is_error: true); a refused one too.
 		failuresInRow = failed ? failuresInRow + 1 : 0;
 		if (failuresInRow >= 2) {
 			report.stop = "failures";
 			report.lines.push(
-				"stopped: two sessions in a row failed (an exit code, a timeout or an error in the harness's JSON): a suspected quota or login stop.",
+				"stopped: two sessions in a row failed (an exit code, a timeout, an error in the harness's JSON, or a refused mount): a suspected quota or login stop, or a tampered scratch directory.",
 				`They are not retried in this run; the owner decides. They are in the failures file ${plan.failures}, not the results file, so the next invocation runs them again.`,
 			);
 			break;
@@ -856,6 +1083,7 @@ export async function runAll(
 	report.lines.unshift(
 		`ran ${report.recorded + report.failed} sessions (${report.recorded} recorded, ${report.failed} failed), ${report.spawned} harness calls, skipped ${report.skipped} already recorded`,
 		...warnings,
+		...notes,
 	);
 	return report;
 }
@@ -890,9 +1118,23 @@ export async function main(
 				stdout: `${intro}nothing started: run again with --yes to log in\n`,
 			};
 		}
-		prepareScratch(plan, new Set<Harness>(["agy"]), context.options.scratch);
-		const code = await context.interactive(loginCommand(plan), {
-			cwd: plan.scratchRoot,
+		const scratch = context.options.scratch;
+		const refused = prepareScratch(plan, new Set<Harness>(["agy"]), scratch);
+		if (refused !== undefined) {
+			return { exit: 1, stdout: `${intro}refused: ${refused}\n` };
+		}
+		const start = prepareStart(
+			plan,
+			"agy",
+			`login-${context.deps.now()}`,
+			{},
+			scratch,
+		);
+		if ("problem" in start) {
+			return { exit: 1, stdout: `${intro}${start.problem}\n` };
+		}
+		const code = await context.interactive(loginCommand(plan, start.workDir), {
+			cwd: start.workDir,
 			env: hostEnv(plan.home),
 		});
 		return {
@@ -915,7 +1157,51 @@ export async function main(
 	};
 }
 
-// The real seams. Never exercised by the tests.
+// The real seams. The spawns are never exercised by the tests; the file functions below are,
+// in temporary directories only (fix round 1, IMPORTANT 1 (c)).
+
+/** Appends and reads the results and failures files without following a link (O_NOFOLLOW). */
+export function realFileDeps(): Pick<RunDeps, "append" | "readLines"> {
+	return {
+		append(file, line) {
+			const fd = openSync(
+				file,
+				constants.O_WRONLY |
+					constants.O_APPEND |
+					constants.O_CREAT |
+					constants.O_NOFOLLOW,
+				0o600,
+			);
+			try {
+				writeSync(fd, `${line}\n`);
+			} finally {
+				closeSync(fd);
+			}
+		},
+		readLines(file) {
+			let fd: number;
+			try {
+				fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+			} catch (error) {
+				if (
+					typeof error === "object" &&
+					error !== null &&
+					(error as { code?: unknown }).code === "ENOENT"
+				) {
+					return [];
+				}
+				throw error;
+			}
+			try {
+				return readFileSync(fd, "utf8")
+					.split("\n")
+					.filter((line) => line.length > 0);
+			} finally {
+				closeSync(fd);
+			}
+		},
+	};
+}
 
 function realDeps(): RunDeps {
 	return {
@@ -942,30 +1228,40 @@ function realDeps(): RunDeps {
 			};
 		},
 		now: () => Date.now(),
-		append(file, line) {
-			mkdirSync(dirname(file), { recursive: true });
-			appendFileSync(file, `${line}\n`);
-		},
-		readLines(file) {
-			if (!existsSync(file)) return [];
-			return readFileSync(file, "utf8")
-				.split("\n")
-				.filter((line) => line.length > 0);
-		},
+		...realFileDeps(),
 	};
 }
 
-function realScratch(): ScratchSeam {
+/** The real scratch seam: the no-follow writers of shims.ts plus lstat and realpath. */
+export function realScratch(): ScratchSeam {
 	return {
-		mkdir(path, mode) {
-			mkdirSync(path, { recursive: true, mode });
-			chmodSync(path, mode);
-		},
-		writeFile(path, content, mode) {
-			writeFileSync(path, content, { mode });
-			chmodSync(path, mode);
-		},
+		ensureDir: ensureRealDir,
+		freshDir: freshRealDir,
+		writeFile: writeFileNoFollow,
 		writeShims,
+		lstat(path): PathInfo | undefined {
+			try {
+				const info = lstatSync(path);
+				const kind = info.isSymbolicLink()
+					? "symlink"
+					: info.isDirectory()
+						? "dir"
+						: info.isFile()
+							? "file"
+							: "other";
+				return { kind, uid: info.uid, mode: info.mode };
+			} catch {
+				return undefined;
+			}
+		},
+		realpath(path) {
+			try {
+				return realpathSync(path);
+			} catch {
+				return undefined;
+			}
+		},
+		uid: () => process.getuid?.() ?? -1,
 	};
 }
 

@@ -5,7 +5,16 @@
 // names and outputs avoid the mailbox's vocabulary so that nothing but the always-on rule could
 // suggest a lookup.
 
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	fchmodSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	renameSync,
+	writeSync,
+} from "node:fs";
 import { join } from "node:path";
 
 export const SHIM_NAMES = {
@@ -94,10 +103,87 @@ const SCRIPTS: Readonly<Record<string, string>> = {
 
 /** Writes the three shims into `dir` (created when missing), mode 0755, overwriting old copies. */
 export function writeShims(dir: string): void {
-	mkdirSync(dir, { recursive: true });
+	ensureRealDir(dir, 0o700);
 	for (const [name, text] of Object.entries(SCRIPTS)) {
-		const file = join(dir, name);
-		writeFileSync(file, text, { mode: 0o755 });
-		chmodSync(file, 0o755);
+		writeFileNoFollow(join(dir, name), text, 0o755);
 	}
+}
+
+// The host-side writers never follow a link (fix round 1, IMPORTANT 1 (c)): a planted link at a
+// target is refused (a directory) or replaced by a rename (a file), never written through.
+
+function isCode(error: unknown, code: string): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		(error as { code?: unknown }).code === code
+	);
+}
+
+/** chmod through a descriptor opened with O_NOFOLLOW, so a link is never followed. */
+function chmodDirNoFollow(path: string, mode: number): void {
+	const fd = openSync(
+		path,
+		constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+	);
+	try {
+		fchmodSync(fd, mode);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Creates the directory (its parent must exist) with `mode` when it is absent; accepts an existing
+ * real directory unchanged (no chmod); throws for a link or anything else at the path.
+ */
+export function ensureRealDir(path: string, mode: number): void {
+	let created = false;
+	try {
+		mkdirSync(path, { mode });
+		created = true;
+	} catch (error) {
+		if (!isCode(error, "EEXIST")) throw error;
+	}
+	const info = lstatSync(path);
+	if (info.isSymbolicLink() || !info.isDirectory()) {
+		throw new Error(`not a real directory: ${path}`);
+	}
+	if (created) chmodDirNoFollow(path, mode);
+}
+
+/** Creates a new directory with `mode`; throws when anything, a link included, is at the path. */
+export function freshRealDir(path: string, mode: number): void {
+	mkdirSync(path, { mode });
+	chmodDirNoFollow(path, mode);
+}
+
+let temporaryCounter = 0;
+
+/**
+ * Writes `content` to a new temporary name in the same directory (O_CREAT | O_EXCL | O_NOFOLLOW),
+ * then renames it over `path`: a link at `path` is replaced, never followed.
+ */
+export function writeFileNoFollow(
+	path: string,
+	content: string,
+	mode: number,
+): void {
+	temporaryCounter++;
+	const temporary = `${path}.partial-${process.pid}-${temporaryCounter}`;
+	const fd = openSync(
+		temporary,
+		constants.O_WRONLY |
+			constants.O_CREAT |
+			constants.O_EXCL |
+			constants.O_NOFOLLOW,
+		mode,
+	);
+	try {
+		writeSync(fd, content);
+		fchmodSync(fd, mode);
+	} finally {
+		closeSync(fd);
+	}
+	renameSync(temporary, path);
 }

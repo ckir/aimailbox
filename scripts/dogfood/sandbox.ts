@@ -38,11 +38,14 @@ export const KEYRING_PASSWORD = "dogfood-private";
 export type SandboxOptions = {
 	harness: "claude" | "agy";
 	home: string;
+	/** The scratch root. It is never bound itself (fix round 1, IMPORTANT 1; facts F15). */
 	scratch: string;
 	checkout: string;
 	env: Readonly<Record<string, string>>;
 	/** Required for agy: bound read-write at <home>/.local/share/keyrings (facts F9 addendum). */
 	keyringDir?: string;
+	/** This bwrap start's own working directory under <scratch>/work, the only writable work bind. */
+	workDir: string;
 };
 
 /** Where the harnesses' scratch state lives under the scratch root. */
@@ -71,8 +74,59 @@ export function scratchPaths(scratch: string): ScratchPaths {
 	};
 }
 
-function within(path: string, root: string): boolean {
+/** `path` is `root` or lies under it. */
+export function within(path: string, root: string): boolean {
 	return path === root || path.startsWith(root === "/" ? "/" : `${root}/`);
+}
+
+/** `path` is `root`, lies under it, or is an ancestor of it. */
+function touches(path: string, root: string): boolean {
+	return within(path, root) || within(root, path);
+}
+
+/**
+ * Paths the sandbox must never mount, nor anything under them nor any ancestor of them (fix round
+ * 1, IMPORTANT 2): the owner's runtime directory and session bus, and the system bus. `/var/run`
+ * is a link to `/run` on this machine (measured): as a spelling it is refused before resolving;
+ * after resolving only `/run/user` and `/run/dbus` are compared, because `/etc/resolv.conf`
+ * resolves into `/run/systemd/...` (measured) and must stay bindable.
+ */
+export const FORBIDDEN_SPELLINGS = [
+	"/run/user",
+	"/run/dbus",
+	"/var/run",
+] as const;
+export const FORBIDDEN_RESOLVED = ["/run/user", "/run/dbus"] as const;
+
+/** Why a path given for a mount source is refused by its spelling, or undefined. */
+export function spellingProblem(
+	path: string,
+	home: string,
+): string | undefined {
+	for (const root of FORBIDDEN_SPELLINGS) {
+		if (touches(path, root))
+			return `${path} is, contains or lies under ${root}`;
+	}
+	if (path === "/" || path === "/tmp")
+		return `${path} itself may not be mounted`;
+	if (within(home, path))
+		return `${path} is the home directory or an ancestor of it`;
+	return undefined;
+}
+
+/** Why a resolved mount source is refused, or undefined. */
+export function resolvedProblem(
+	path: string,
+	home: string,
+): string | undefined {
+	for (const root of FORBIDDEN_RESOLVED) {
+		if (touches(path, root))
+			return `resolves to ${path}, which touches ${root}`;
+	}
+	if (path === "/" || path === "/tmp") return `resolves to ${path}`;
+	if (within(home, path))
+		return `resolves to the home directory or an ancestor of it`;
+	return undefined;
 }
 
 function checkedPath(label: string, path: string): string {
@@ -82,101 +136,232 @@ function checkedPath(label: string, path: string): string {
 	return normalize(path).replace(/\/+$/, "") || "/";
 }
 
-/** A mounted host path may not be the home, an ancestor of it, or under /run/user. */
 function checkedMount(label: string, path: string, home: string): string {
 	const p = checkedPath(label, path);
-	if (within(home, p)) {
-		throw new Error(`${label} would expose the whole home directory`);
-	}
-	if (within(p, "/run/user")) {
-		throw new Error(`${label} is under /run/user (the owner's session bus)`);
-	}
+	const problem = spellingProblem(p, home);
+	if (problem !== undefined) throw new Error(`${label}: ${problem}`);
 	return p;
 }
 
-/** The bubblewrap arguments for one harness (facts F9 and its addendum). */
-export function bwrapArgs(options: SandboxOptions): string[] {
+/**
+ * How the host checks a mount source before every bwrap start (fix round 1, IMPORTANT 1 (b)):
+ * `dir` and `file` must exist as that kind, not be a symlink, and resolve to themselves; `system`
+ * (only the root-owned entries of SANDBOX_BINDS_COMMON) is exempt from the link rule, because
+ * `/etc/resolv.conf` is a link on this machine (measured), and gets the resolved-path guard only.
+ */
+export type SourceCheck = "dir" | "file" | "system";
+export type MountSource = { path: string; check: SourceCheck };
+
+type Op = { args: string[]; source?: MountSource };
+
+function bind(
+	flag: "--bind" | "--ro-bind",
+	src: string,
+	dest: string,
+	check: SourceCheck,
+): Op {
+	return { args: [flag, src, dest], source: { path: src, check } };
+}
+
+function overlay(dir: string): Op[] {
+	return [
+		{ args: ["--overlay-src", dir], source: { path: dir, check: "dir" } },
+		{ args: ["--tmp-overlay", dir] },
+	];
+}
+
+/** The validated layout of one sandbox, as one list: `bwrapArgs` renders it, the host checks its sources. */
+function sandboxOps(options: SandboxOptions): Op[] {
 	const home = checkedPath("home", options.home);
 	if (home === "/") throw new Error("home must not be /");
 	const scratch = checkedMount("scratch", options.scratch, home);
 	const checkout = checkedMount("checkout", options.checkout, home);
+	if (within(scratch, checkout) || within(checkout, scratch)) {
+		throw new Error(
+			"scratch: the scratch root and the checkout may not contain each other",
+		);
+	}
 	const paths = scratchPaths(scratch);
+	const workDir = checkedMount("work directory", options.workDir, home);
+	if (!within(workDir, paths.work) || workDir === paths.work) {
+		throw new Error(`work directory must lie under ${paths.work}`);
+	}
 
 	// Facts F13: without --die-with-parent an inner process survives a kill of the outer bwrap
 	// (for agy, an orphan agent with all approvals). It comes first, before every other option.
-	const args: string[] = ["--die-with-parent", "--clearenv"];
+	const ops: Op[] = [{ args: ["--die-with-parent"] }, { args: ["--clearenv"] }];
 	for (const [name, value] of Object.entries(options.env)) {
-		args.push("--setenv", name, value);
+		ops.push({ args: ["--setenv", name, value] });
 	}
-	args.push("--tmpfs", home, "--tmpfs", "/tmp");
-	for (const bind of SANDBOX_BINDS_COMMON) {
-		args.push(`--${bind.kind}`, bind.src, bind.dest);
+	ops.push({ args: ["--tmpfs", home] }, { args: ["--tmpfs", "/tmp"] });
+	for (const entry of SANDBOX_BINDS_COMMON) {
+		if (entry.kind === "ro-bind") {
+			ops.push(bind("--ro-bind", entry.src, entry.dest, "system"));
+		} else {
+			ops.push({ args: ["--symlink", entry.src, entry.dest] });
+		}
 	}
 	// The binary directories read-only (F9, "Directories the sandbox needs").
 	for (const dir of [join(home, ".local", "bin"), join(home, ".bun")]) {
-		args.push("--ro-bind", dir, dir);
+		ops.push(bind("--ro-bind", dir, dir, "dir"));
 	}
 	if (options.harness === "claude") {
 		// F9 fenced block, the claude comment.
 		const config = join(home, ".claude");
 		const versions = join(home, ".local", "share", "claude");
-		args.push(
-			"--overlay-src",
-			config,
-			"--tmp-overlay",
-			config,
-			"--bind",
-			paths.claudeProjects,
-			join(config, "projects"),
-			"--bind",
-			paths.claudeJson,
-			join(home, ".claude.json"),
-			"--ro-bind",
-			versions,
-			versions,
+		ops.push(
+			...overlay(config),
+			bind("--bind", paths.claudeProjects, join(config, "projects"), "dir"),
+			bind("--bind", paths.claudeJson, join(home, ".claude.json"), "file"),
+			bind("--ro-bind", versions, versions, "dir"),
 		);
 	} else {
 		if (options.keyringDir === undefined) {
 			throw new Error("agy needs a keyring directory");
 		}
 		const keyring = checkedMount("keyring directory", options.keyringDir, home);
+		const keyringProblem = keyringLayoutProblem(keyring, scratch);
+		if (keyringProblem !== undefined) throw new Error(keyringProblem);
 		// F9 fenced block, the agy comment, plus the F9 addendum's private keyring binds.
 		const config = join(home, ".gemini");
 		const cli = join(config, "antigravity-cli");
-		args.push(
-			"--overlay-src",
-			config,
-			"--tmp-overlay",
-			config,
-			"--bind",
-			paths.agyBrain,
-			join(cli, "brain"),
-			"--bind",
-			paths.agyConversations,
-			join(cli, "conversations"),
-			"--ro-bind",
-			"/etc/dbus-1",
-			"/etc/dbus-1",
-			"--bind",
-			keyring,
-			join(home, ".local", "share", "keyrings"),
+		ops.push(
+			...overlay(config),
+			bind("--bind", paths.agyBrain, join(cli, "brain"), "dir"),
+			bind("--bind", paths.agyConversations, join(cli, "conversations"), "dir"),
+			bind("--ro-bind", "/etc/dbus-1", "/etc/dbus-1", "dir"),
+			bind("--bind", keyring, join(home, ".local", "share", "keyrings"), "dir"),
 		);
 	}
-	args.push(
-		"--bind",
-		scratch,
-		scratch,
-		"--ro-bind",
-		checkout,
-		checkout,
-		"--proc",
-		"/proc",
-		"--dev",
-		"/dev",
-		"--unshare-all",
-		"--share-net",
+	// Fix round 1, IMPORTANT 1 (a) and facts F16: the session's own work directory writable, the
+	// shims read-only, and of the checkout only src and tsconfig.json, read-only. Never the
+	// scratch root, the results file or the failures file.
+	ops.push(
+		bind("--bind", workDir, workDir, "dir"),
+		bind("--ro-bind", paths.bin, paths.bin, "dir"),
+		bind("--ro-bind", join(checkout, "src"), join(checkout, "src"), "dir"),
+		bind(
+			"--ro-bind",
+			join(checkout, "tsconfig.json"),
+			join(checkout, "tsconfig.json"),
+			"file",
+		),
+		{ args: ["--proc", "/proc"] },
+		{ args: ["--dev", "/dev"] },
+		{ args: ["--unshare-all"] },
+		{ args: ["--share-net"] },
 	);
-	return args;
+	return ops;
+}
+
+/**
+ * Why a keyring directory would re-expose the scratch state, or undefined: it may not be or
+ * contain the scratch root, and may not lie in the work, shims or other harness directories.
+ */
+export function keyringLayoutProblem(
+	keyring: string,
+	scratch: string,
+): string | undefined {
+	if (within(scratch, keyring)) {
+		return "keyring directory: it may not be or contain the scratch root";
+	}
+	const paths = scratchPaths(scratch);
+	for (const taken of [
+		paths.work,
+		paths.bin,
+		paths.claudeDir,
+		paths.agyBrain,
+		paths.agyConversations,
+		paths.claudeJson,
+	]) {
+		if (touches(keyring, taken)) {
+			return `keyring directory: it may not touch ${taken}`;
+		}
+	}
+	return undefined;
+}
+
+/** The bubblewrap arguments for one harness (facts F9, its addendum, F13, F15, F16). */
+export function bwrapArgs(options: SandboxOptions): string[] {
+	return sandboxOps(options).flatMap((op) => op.args);
+}
+
+/** Every host path `bwrapArgs` mounts, with how the host must check it before the start. */
+export function mountSources(options: SandboxOptions): MountSource[] {
+	return sandboxOps(options).flatMap((op) =>
+		op.source === undefined ? [] : [op.source],
+	);
+}
+
+/** What the host check needs to know about a path, without following a link. */
+export type PathInfo = {
+	kind: "dir" | "file" | "symlink" | "other";
+	uid: number;
+	mode: number;
+};
+
+export type PathProbe = {
+	lstat(path: string): PathInfo | undefined;
+	realpath(path: string): string | undefined;
+};
+
+/**
+ * The host check before every bwrap start (fix round 1, IMPORTANT 1 (b) and IMPORTANT 2): each
+ * source must resolve, must not touch the forbidden runtime paths before or after resolving, and
+ * (except `system` sources) must be a real `dir` or `file` that resolves to itself. Returns the
+ * refusal, or undefined.
+ */
+export function mountProblem(
+	sources: readonly MountSource[],
+	home: string,
+	probe: PathProbe,
+): string | undefined {
+	for (const source of sources) {
+		const spelled = spellingProblem(source.path, home);
+		if (spelled !== undefined) return `refused mount source: ${spelled}`;
+		const resolved = probe.realpath(source.path);
+		if (resolved === undefined) {
+			return `refused mount source: ${source.path} does not exist`;
+		}
+		const problem = resolvedProblem(resolved, home);
+		if (problem !== undefined) {
+			return `refused mount source: ${source.path} ${problem}`;
+		}
+		if (source.check === "system") continue;
+		const info = probe.lstat(source.path);
+		if (info === undefined || info.kind !== source.check) {
+			return `refused mount source: ${source.path} is not a real ${source.check === "dir" ? "directory" : "file"}${info?.kind === "symlink" ? " (a symlink)" : ""}`;
+		}
+		if (resolved !== source.path) {
+			return `refused mount source: ${source.path} resolves to another path`;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * A directory that only this user may use (fix round 1, IMPORTANT 1 (d)): a real directory, not a
+ * link, owned by `uid`, with no group or other permission bits, resolving to itself.
+ */
+export function privateDirProblem(
+	label: string,
+	path: string,
+	uid: number,
+	probe: PathProbe,
+): string | undefined {
+	const info = probe.lstat(path);
+	if (info === undefined) return `${label} ${path} does not exist`;
+	if (info.kind !== "dir") {
+		return `${label} ${path} is not a real directory${info.kind === "symlink" ? " (a symlink)" : ""}`;
+	}
+	if (info.uid !== uid) return `${label} ${path} is owned by another user`;
+	if ((info.mode & 0o077) !== 0) {
+		return `${label} ${path} has group or other permission bits (it must be mode 0700)`;
+	}
+	if (probe.realpath(path) !== path) {
+		return `${label} ${path} resolves to another path`;
+	}
+	return undefined;
 }
 
 /**

@@ -3,6 +3,12 @@ import {
 	agyCommand,
 	bwrapArgs,
 	KEYRING_PASSWORD,
+	type MountSource,
+	mountProblem,
+	mountSources,
+	type PathInfo,
+	type PathProbe,
+	privateDirProblem,
 	SANDBOX_BINDS_COMMON,
 	type SandboxOptions,
 	scratchPaths,
@@ -12,21 +18,57 @@ const HOME = "/home/tester";
 const SCRATCH = "/tmp/aimailbox-dogfood";
 const CHECKOUT = "/home/tester/src/aimailbox";
 const KEYRING = "/tmp/aimailbox-dogfood/agy-keyring";
+const WORK = `${SCRATCH}/work/claude-grid-table-0-1`;
 
+/** The options, with the work directory under whatever scratch root is given. */
 function options(
 	harness: "claude" | "agy",
 	extra: Partial<SandboxOptions> = {},
 ): SandboxOptions {
+	const scratch = extra.scratch ?? SCRATCH;
 	return {
 		harness,
 		home: HOME,
-		scratch: SCRATCH,
+		scratch,
 		checkout: CHECKOUT,
 		env: { PATH: "/usr/bin:/bin", HOME, LANG: "C.UTF-8" },
 		keyringDir: KEYRING,
+		workDir: `${scratch}/work/claude-grid-table-0-1`,
 		...extra,
 	};
 }
+
+/** A host where every path is a real directory owned by 1001, except what a test plants. */
+function probe(
+	planted: Readonly<Record<string, PathInfo | undefined>> = {},
+	resolved: Readonly<Record<string, string | undefined>> = {},
+): PathProbe {
+	return {
+		lstat(path) {
+			if (path in planted) return planted[path];
+			const file =
+				path.endsWith(".json") ||
+				[
+					"/etc/resolv.conf",
+					"/etc/hosts",
+					"/etc/nsswitch.conf",
+					"/etc/passwd",
+					"/etc/group",
+				].includes(path);
+			return { kind: file ? "file" : "dir", uid: 1001, mode: 0o40700 };
+		},
+		realpath(path) {
+			if (path in resolved) return resolved[path];
+			// measured on this machine: /etc/resolv.conf is a link into /run/systemd
+			if (path === "/etc/resolv.conf") {
+				return "/run/systemd/resolve/stub-resolv.conf";
+			}
+			return path;
+		},
+	};
+}
+
+const LINK: PathInfo = { kind: "symlink", uid: 1001, mode: 0o120777 };
 
 type Op = { flag: string; values: string[] };
 
@@ -199,29 +241,104 @@ describe("bwrapArgs, both harnesses", () => {
 			}
 		});
 
-		test(`${harness}: the scratch directory writable, the checkout read-only, /proc and /dev`, () => {
+		test(`${harness}: never the scratch root, the results or failures file, nor the whole checkout (fix round 1, IMPORTANT 1)`, () => {
+			const args = bwrapArgs(options(harness));
+			const sources = mounts(ops(args)).flatMap((m) =>
+				m.src === undefined ? [] : [m.src],
+			);
+			for (const path of [
+				SCRATCH,
+				`${SCRATCH}/results.jsonl`,
+				`${SCRATCH}/results.failures.jsonl`,
+				`${SCRATCH}/work`,
+				CHECKOUT,
+				`${CHECKOUT}/docs`,
+			]) {
+				expect<boolean>(sources.includes(path)).toBe(false);
+				expect<boolean>(args.includes(path)).toBe(false);
+			}
+		});
+
+		test(`${harness}: the work directory writable, the shims and checkout src and tsconfig.json read-only (facts F16), /proc and /dev`, () => {
 			const list = ops(bwrapArgs(options(harness)));
-			expect<number>(
+			const has = (flag: string, path: string) =>
 				list.filter(
+					(op) =>
+						op.flag === flag && op.values[0] === path && op.values[1] === path,
+				).length;
+			expect<number>(has("--bind", WORK)).toBe(1);
+			expect<number>(has("--ro-bind", `${SCRATCH}/bin`)).toBe(1);
+			expect<number>(has("--ro-bind", `${CHECKOUT}/src`)).toBe(1);
+			expect<number>(has("--ro-bind", `${CHECKOUT}/tsconfig.json`)).toBe(1);
+			expect<boolean>(
+				list.some(
 					(op) =>
 						op.flag === "--bind" &&
-						op.values[0] === SCRATCH &&
-						op.values[1] === SCRATCH,
-				).length,
-			).toBe(1);
-			expect<number>(
-				list.filter(
-					(op) =>
-						op.flag === "--ro-bind" &&
-						op.values[0] === CHECKOUT &&
-						op.values[1] === CHECKOUT,
-				).length,
-			).toBe(1);
+						(op.values[0] ?? "").startsWith(`${SCRATCH}/bin`),
+				),
+			).toBe(false);
 			expect<boolean>(
-				list.some((op) => op.flag === "--bind" && op.values[0] === CHECKOUT),
+				list.some(
+					(op) =>
+						op.flag === "--bind" && (op.values[0] ?? "").startsWith(CHECKOUT),
+				),
 			).toBe(false);
 			expect<number>(indexOfOp(list, "--proc", "/proc") >= 0 ? 1 : 0).toBe(1);
 			expect<number>(indexOfOp(list, "--dev", "/dev") >= 0 ? 1 : 0).toBe(1);
+		});
+
+		test(`${harness}: every writable bind is the work directory or a fixed state directory`, () => {
+			const writable = ops(bwrapArgs(options(harness)))
+				.filter((op) => op.flag === "--bind")
+				.map((op) => op.values[0] ?? "");
+			const allowed =
+				harness === "claude"
+					? [WORK, `${SCRATCH}/claude/projects`, `${SCRATCH}/claude.json`]
+					: [WORK, `${SCRATCH}/agy-brain`, `${SCRATCH}/agy-conv`, KEYRING];
+			expect<string[]>(writable.sort()).toEqual(allowed.sort());
+		});
+
+		test(`${harness}: mountSources lists every bind and overlay source of the arguments`, () => {
+			const input = options(harness);
+			const listed = mountSources(input).map((s) => s.path);
+			const fromArgs = mounts(ops(bwrapArgs(input))).flatMap((m) =>
+				m.flag === "--tmp-overlay" || m.src === undefined ? [] : [m.src],
+			);
+			expect<string[]>([...listed].sort()).toEqual([...fromArgs].sort());
+			for (const source of mountSources(input)) {
+				const common = SANDBOX_BINDS_COMMON.some(
+					(b) => b.kind === "ro-bind" && b.src === source.path,
+				);
+				expect<string>(source.check === "system" ? "system" : "strict").toBe(
+					common ? "system" : "strict",
+				);
+			}
+		});
+
+		test(`${harness}: a work directory outside <scratch>/work throws`, () => {
+			for (const workDir of [
+				SCRATCH,
+				`${SCRATCH}/work`,
+				`${SCRATCH}/bin`,
+				"/tmp/elsewhere/work/x",
+			]) {
+				expect(() => bwrapArgs(options(harness, { workDir }))).toThrow();
+			}
+		});
+
+		test(`${harness}: a scratch root that touches /run/user, /run/dbus or /var/run, is /tmp, or lies in the checkout throws (fix round 1, IMPORTANT 2)`, () => {
+			for (const scratch of [
+				"/run",
+				"/var/run/user/1001/x",
+				"/run/dbus/x",
+				"/var",
+				"/tmp",
+				`${CHECKOUT}/scratch`,
+				CHECKOUT,
+				"/home/tester/src",
+			]) {
+				expect(() => bwrapArgs(options(harness, { scratch }))).toThrow();
+			}
 		});
 
 		test(`${harness}: the binaries' directories read-only`, () => {
@@ -362,6 +479,149 @@ describe("bwrapArgs, agy", () => {
 		expect(() => bwrapArgs(rest)).toThrow();
 		for (const keyringDir of [HOME, "/home", "/", "/run/user/1000/keyrings"]) {
 			expect(() => bwrapArgs(options("agy", { keyringDir }))).toThrow();
+		}
+	});
+
+	test("a keyring directory that is the owner's runtime directory, /tmp, or re-exposes the scratch state throws (fix round 1, IMPORTANT 2)", () => {
+		for (const keyringDir of [
+			"/var/run/user/1001",
+			"/run",
+			"/tmp",
+			SCRATCH,
+			"/tmp/aimailbox-dogfood/work/k",
+			`${SCRATCH}/bin`,
+			`${SCRATCH}/agy-brain`,
+			`${SCRATCH}/agy-conv/k`,
+			`${SCRATCH}/claude`,
+		]) {
+			expect(() => bwrapArgs(options("agy", { keyringDir }))).toThrow();
+		}
+		expect<number>(
+			bwrapArgs(options("agy", { keyringDir: "/home/tester/keys" })).length > 0
+				? 1
+				: 0,
+		).toBe(1);
+	});
+});
+
+describe("mountProblem, the host check before every bwrap start", () => {
+	for (const harness of ["claude", "agy"] as const) {
+		test(`${harness}: a host as measured (resolv.conf a link into /run/systemd) passes`, () => {
+			expect<string | undefined>(
+				mountProblem(mountSources(options(harness)), HOME, probe()),
+			).toBe(undefined);
+		});
+
+		test(`${harness}: a symlink at any strict source is refused`, () => {
+			const strict = mountSources(options(harness)).filter(
+				(s) => s.check !== "system",
+			);
+			expect<boolean>(strict.length >= 9).toBe(true);
+			for (const source of strict) {
+				const problem = mountProblem(
+					mountSources(options(harness)),
+					HOME,
+					probe({ [source.path]: LINK }, { [source.path]: "/srv/target" }),
+				);
+				expect<boolean>(problem?.includes(source.path) ?? false).toBe(true);
+				expect<boolean>(problem?.includes("(a symlink)") ?? false).toBe(true);
+			}
+		});
+
+		test(`${harness}: a strict source whose parent is a link (it resolves elsewhere) is refused`, () => {
+			for (const source of mountSources(options(harness)).filter(
+				(s) => s.check !== "system",
+			)) {
+				const problem = mountProblem(
+					mountSources(options(harness)),
+					HOME,
+					probe({}, { [source.path]: `/srv/elsewhere${source.path}` }),
+				);
+				expect<boolean>(
+					problem?.includes("resolves to another path") ?? false,
+				).toBe(true);
+			}
+		});
+
+		test(`${harness}: a missing source, or a file where a directory belongs, is refused`, () => {
+			const sources = mountSources(options(harness));
+			const dir = sources.find((s) => s.check === "dir") as MountSource;
+			expect<boolean>(
+				mountProblem(
+					sources,
+					HOME,
+					probe({}, { [dir.path]: undefined }),
+				)?.includes("does not exist") ?? false,
+			).toBe(true);
+			expect<boolean>(
+				mountProblem(
+					sources,
+					HOME,
+					probe({ [dir.path]: { kind: "file", uid: 1001, mode: 0o100600 } }),
+				)?.includes("not a real directory") ?? false,
+			).toBe(true);
+		});
+
+		test(`${harness}: any source resolving to /run/user, /run/dbus, the home or above it is refused, system ones included`, () => {
+			for (const source of mountSources(options(harness))) {
+				for (const target of [
+					"/run/user/1001",
+					"/run/dbus",
+					"/run",
+					HOME,
+					"/",
+				]) {
+					const problem = mountProblem(
+						mountSources(options(harness)),
+						HOME,
+						probe({}, { [source.path]: target }),
+					);
+					expect<boolean>(problem !== undefined).toBe(true);
+				}
+			}
+		});
+	}
+});
+
+describe("privateDirProblem, the scratch root and keyring check", () => {
+	const ROOT = "/tmp/aimailbox-dogfood";
+	test("a real directory of this user with mode 0700 that resolves to itself passes", () => {
+		expect<string | undefined>(
+			privateDirProblem("scratch root", ROOT, 1001, probe()),
+		).toBe(undefined);
+	});
+
+	test("a link, a file, another owner, group or other bits, or another real path is refused", () => {
+		const cases: [
+			Record<string, PathInfo | undefined>,
+			Record<string, string>,
+			string,
+		][] = [
+			[{ [ROOT]: LINK }, {}, "symlink"],
+			[
+				{ [ROOT]: { kind: "file", uid: 1001, mode: 0o100600 } },
+				{},
+				"not a real directory",
+			],
+			[
+				{ [ROOT]: { kind: "dir", uid: 1002, mode: 0o40700 } },
+				{},
+				"another user",
+			],
+			[{ [ROOT]: { kind: "dir", uid: 1001, mode: 0o40750 } }, {}, "mode 0700"],
+			[{ [ROOT]: { kind: "dir", uid: 1001, mode: 0o40701 } }, {}, "mode 0700"],
+			[{ [ROOT]: undefined }, {}, "does not exist"],
+			[{}, { [ROOT]: "/srv/other" }, "resolves to another path"],
+		];
+		for (const [planted, resolved, words] of cases) {
+			expect<string>(
+				privateDirProblem(
+					"scratch root",
+					ROOT,
+					1001,
+					probe(planted, resolved),
+				) ?? "",
+			).toContain(words);
 		}
 	});
 });
