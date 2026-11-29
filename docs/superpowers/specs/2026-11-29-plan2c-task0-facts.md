@@ -201,6 +201,18 @@ With `bwrap ... --bind <scratch>/linked /mnt-x` where `<scratch>/linked` is a sy
 
 `bun --no-env-file --config=/dev/null --tsconfig-override=<checkout>/tsconfig.json run <checkout>/src/client/main.ts status` ran inside a sandbox with only `<checkout>/src` and `<checkout>/tsconfig.json` bound read-only (the rest of the checkout, including `docs/`, absent). Bind those two, not the checkout.
 
+## F17 `--share-net` shares the host network namespace, so the host's abstract unix sockets (the X server) are reachable: MEASURED
+
+Listening abstract sockets on this machine include `@/tmp/.X11-unix/X10` (the owner's X display) and `@/tmp/.ICE-unix/<n>`. From inside a sandbox
+started with `--share-net`, no home, no environment, no cookie, a one-shot X11 connection request (sent and nothing more) was ACCEPTED (status 1):
+an all-approvals agent could drive the owner's desktop. Fix, measured: run the sandbox inside a private network namespace with outbound access
+through `pasta` (passt, `/usr/bin/pasta`, installed): `pasta --config-net -- bwrap ... --share-net -- <cmd>`. In that command the same probe got
+`ConnectionRefusedError` for the X server while an HTTPS request to the model API host still reached the server (HTTP 404 on `/`, so DNS and routing
+work). Killing: SIGKILL of the outer `pasta` process alone left the inner processes alive (MEASURED), killing the inner `bwrap` took its children
+with it (`--die-with-parent`), and SIGKILL of the whole PROCESS GROUP (`setsid pasta ...`, then `kill -9 -- -<pgid>`) left nothing alive. So every
+sandbox is started as `pasta --config-net -- bwrap --die-with-parent ...` in its own process group and a timeout kills the group, not one pid.
+`pasta` must exist on the machine (refuse to run without it). Not measured: an interactive login (terminal attached) through `pasta`.
+
 ## F13 Killing the sandbox kills what runs in it only with `--die-with-parent`: MEASURED
 
 `bwrap ... --unshare-all -- sh -c 'sleep N'` with the outer `bwrap` process killed with SIGKILL: the inner `sleep` survived (an orphan inside
