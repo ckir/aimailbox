@@ -224,6 +224,12 @@ unless the runner handles SIGHUP and SIGQUIT and kills the group; a SIGKILL of t
 until the harness ends (Claude by `--max-turns`, agy by `--print-timeout`): a residual risk to state to the owner, with no mechanism found (`timeout`
 on this machine is uutils 0.10.0 and does not kill a process group).
 
+Measured by the final whole-branch reviewer (2026-11-29), with the flags above: a harmless listener bound to ALL host interfaces (`0.0.0.0`) was
+CONNECTED from inside the sandbox through the host's container-bridge address (`docker0`), but refused through `127.0.0.1` and through the
+host's main interface address (pasta copies that address into its namespace). So the sandbox can still reach host services bound to all
+interfaces through a host address pasta does not copy; this is stated in the plan text and the protocol, and no fix was found (a filter would need
+nftables or a different network helper).
+
 ## F13 Killing the sandbox kills what runs in it only with `--die-with-parent`: MEASURED
 
 `bwrap ... --unshare-all -- sh -c 'sleep N'` with the outer `bwrap` process killed with SIGKILL: the inner `sleep` survived (an orphan inside
