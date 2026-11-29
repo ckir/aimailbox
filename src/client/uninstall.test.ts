@@ -1,7 +1,9 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { LIMITS } from "../core/limits.ts";
 import { NO_HOME } from "./paths.ts";
 import { agyRuleText, claudeRuleText } from "./rule-files.ts";
 import type { Runtime, Seam } from "./seam.ts";
@@ -829,6 +831,54 @@ describe("--store", () => {
 			0,
 		);
 		expect<unknown>(exists(p.journal)).toBe(true);
+	});
+
+	test("a dry run on a 0-byte store changes nothing: it stays empty", async () => {
+		const p = place();
+		fs.mkdirSync(p.data, { recursive: true });
+		fs.writeFileSync(p.store, "");
+		const result = await runUninstall(seamFor(p, { interactive: false }), {
+			harness: "none",
+			policy: false,
+			store: true,
+			dryRun: true,
+		});
+		expect<unknown>(lines(result.text)[2]).toBe(
+			`store ${p.store}: would remove (holds 0 notes and 0 drafts)`,
+		);
+		expect<unknown>(fs.statSync(p.store).size).toBe(0);
+	});
+
+	test("a store with an old draft: a dry run keeps the row and counts it, and so does the real run", async () => {
+		const p = place();
+		await makeStore(p, { pending: 0, local: 0, drafts: 0 });
+		const db = new Database(p.store);
+		db.run(
+			"INSERT INTO drafts (draft_id, box, kind, bytes, workspace_dir, call_dir, remotes_json, created_at) VALUES ('old', 'npm/left-pad', 'question', 'x', '/w', '/w', '[]', ?)",
+			[TEST_NOW - LIMITS.draftKeepMs - 1],
+		);
+		db.close();
+		const before = Bun.hash(fs.readFileSync(p.store));
+		const dry = await runUninstall(seamFor(p, { interactive: false }), {
+			harness: "none",
+			policy: false,
+			store: true,
+			dryRun: true,
+		});
+		expect<unknown>(lines(dry.text)[2]).toBe(
+			`store ${p.store}: would remove (holds 0 notes and 1 draft)`,
+		);
+		expect<unknown>(Bun.hash(fs.readFileSync(p.store))).toBe(before);
+		const real = await runUninstall(seamFor(p), {
+			harness: "none",
+			policy: false,
+			store: true,
+			dryRun: false,
+		});
+		expect<unknown>(lines(real.text)[2]).toBe(
+			`store ${p.store}: removed (held 0 notes and 1 draft)`,
+		);
+		expect<unknown>(exists(p.store)).toBe(false);
 	});
 
 	test("a dry run on an unreadable store says would remove (its content could not be read)", async () => {

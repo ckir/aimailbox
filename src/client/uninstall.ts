@@ -14,7 +14,7 @@ import { isOwnLauncher } from "./launcher.ts";
 import { binDir, NO_HOME, policyPath, showPath, storePath } from "./paths.ts";
 import { countPolicyRules } from "./policy-file.ts";
 import type { CommandResult, Seam } from "./seam.ts";
-import { openStore } from "./store.ts";
+import { countStore } from "./store.ts";
 
 export type UninstallOptions = {
 	harness?: "claude" | "agy" | "all" | "none";
@@ -50,19 +50,15 @@ async function describePolicy(
 	}
 }
 
-/** The store is opened here, before it goes: only a file that exists is ever opened. */
+/** The store is counted read-only, before it goes: nothing is created, written or pruned. */
 async function describeStore(
-	seam: Seam,
+	_seam: Seam,
 	file: string,
 ): Promise<string | undefined> {
-	try {
-		const opened = await openStore(file, seam);
-		if (!opened.ok) return undefined;
-		const counts = opened.value.counts();
-		return `${plural(counts.pending + counts.localOnly, "note")} and ${plural(counts.drafts, "draft")}`;
-	} catch {
-		return undefined;
-	}
+	const counted = countStore(file);
+	if (!counted.ok) return undefined;
+	const counts = counted.value;
+	return `${plural(counts.pending + counts.localOnly, "note")} and ${plural(counts.drafts, "draft")}`;
 }
 
 /**
