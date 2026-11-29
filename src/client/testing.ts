@@ -2,7 +2,7 @@
 // ones from seam-real.ts; the clock, randomness, terminal flag and operating-system facts
 // are fixed so that every printed text is deterministic.
 
-import type { Seam } from "./seam.ts";
+import type { Runtime, Seam } from "./seam.ts";
 import * as seamReal from "./seam-real.ts";
 
 /** What the test seam's real git gets on top of the real seam's variables. */
@@ -30,6 +30,8 @@ export type TestSeamOptions = {
 	hostName?: string;
 	userName?: string;
 	addresses?: string[];
+	/** The running client; bun 1.4.4 at `/opt/bun/bin/bun` and `<dir>/checkout/src/client/main.ts` when omitted. */
+	runtime?: Runtime;
 };
 
 export type TestSeam = Seam & {
@@ -85,6 +87,12 @@ export function testSeam(dir: string, options: TestSeamOptions = {}): TestSeam {
 				env: { PATH: process.env.PATH, HOME: homeDir },
 				extraEnv: TEST_GIT_ENV,
 			}),
+		runtime: () =>
+			options.runtime ?? {
+				bunPath: "/opt/bun/bin/bun",
+				entryPath: `${dir}/checkout/src/client/main.ts`,
+				bunVersion: "1.4.4",
+			},
 		setInteractive(value) {
 			interactive = value;
 		},

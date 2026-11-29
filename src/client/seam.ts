@@ -4,6 +4,16 @@
 
 export type CommandResult = { text: string; exit: 0 | 1 | 2 | 3 };
 
+/** What `fs.kind` reports about an entry, without following a symbolic link. */
+export type EntryKind = "missing" | "file" | "directory" | "symlink" | "other";
+
+/** The running client: the bun that runs it, the entry file it was started from, bun's version. */
+export type Runtime = {
+	bunPath: string;
+	entryPath: string;
+	bunVersion: string;
+};
+
 export type Seam = {
 	readonly env: Readonly<Record<string, string | undefined>>;
 	/** Milliseconds since the epoch. */
@@ -42,6 +52,17 @@ export type Seam = {
 		 * error throws.
 		 */
 		entryExists(path: string): Promise<boolean>;
+		/**
+		 * What is at `path`, without following a symbolic link (`lstat`): `"missing"` (ENOENT,
+		 * ENOTDIR), `"file"`, `"directory"`, `"symlink"` (live or dangling) or `"other"` (a FIFO,
+		 * a socket, a device). Any other error throws.
+		 */
+		kind(path: string): Promise<EntryKind>;
+		/**
+		 * Removes a regular file and nothing else. THROWS `Error("not a regular file")` for a
+		 * symbolic link, a directory or a FIFO, and then does nothing; a missing path throws too.
+		 */
+		remove(path: string): Promise<void>;
 	};
 	os: {
 		homeDir(): string;
@@ -54,4 +75,6 @@ export type Seam = {
 		args: readonly string[],
 		cwd: string,
 	): Promise<{ ok: boolean; stdout: string }>;
+	/** The bun, the entry file and the bun version of this running client. */
+	runtime(): Runtime;
 };
