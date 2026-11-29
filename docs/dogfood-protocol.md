@@ -34,6 +34,8 @@ That is 130 harness calls per harness, 140 sessions and 260 harness calls for bo
 - the one-time `agy` login step (`--login agy --yes`, section 6) is itself one paid session;
 - one `agy` login check before the `agy` sessions (a paid session) in every run that includes `agy`;
 - one `--version` call per harness before its sessions (no login and no model call, so no quota);
+- the preflight: one `aimailbox status` call per harness inside its sandbox, after the version calls and before any paid call (no model
+  call, so no quota; section 3);
 - stage 2, only when the scorer says `expand` for a harness (sections 7 and 8): 20 more control sessions for that harness only, so 40 controls in
   all. A stage 2 run for `agy` repeats the version call and the paid login check.
 
@@ -45,33 +47,49 @@ already in the results file is not run again, so a killed run resumes.
 
 ## 3. What must be installed
 
-On the machine, on `PATH`:
+On the machine:
 
-- `bwrap` (bubblewrap) and `pasta` (from the passt package): the runner refuses to start, and refuses the login step, when either is missing,
-  and says which one;
+- `bwrap` (bubblewrap) and `pasta` (from the passt package), in `/usr/bin` or `/bin`: the runner looks for them there only, not on your
+  `PATH`, and refuses to start, and refuses the login step, when either is missing, and says which one;
 - [Bun](https://bun.sh), the same one that runs the client;
 - `claude` (Claude Code) and `agy` (the Antigravity CLI), logged in as you normally are for `claude`;
 - `dbus-run-session` and `gnome-keyring-daemon`, which give `agy` a private keyring inside the sandbox (section 6).
 
-The runs are against the real installation, because that is what a real agent sees. Run `bun run src/client/main.ts setup` first (see the
-README), so that the rule files and the `aimailbox` launcher exist.
+Bun, the harnesses, the keyring tools and the launcher are found inside the sandbox through its own `PATH`: `<home>/.local/bin`,
+`<home>/.bun/bin`, `/usr/bin`, `/bin`, then the shims.
 
-The runner needs Linux, with these host paths present, because a mount source that is missing is refused and nothing is started: `/etc/ssl`,
-`/etc/ca-certificates`, `/etc/dbus-1`, `<home>/.bun`, `<home>/.local/bin` and `<home>/.local/share/claude`. `--keyring-dir` must be a directory
-that does not exist yet (the runner creates it with mode 0700) or an existing one owned by you with mode 0700 that is empty or holds only
-`login.keyring` and `user.keystore`. The presence of `dbus-run-session` and `gnome-keyring-daemon` is not checked up front: without them the
-`agy` sessions fail inside the sandbox.
+The runs are against the real installation, because that is what a real agent sees. Run `bun run src/client/main.ts setup` first (see the
+README), so that the rule files and the `aimailbox` launcher exist, with `CLAUDE_CONFIG_DIR` unset (the sandbox clears the environment and
+reads `<home>/.claude`), and start the runner from the same checkout setup was run from (the launcher runs that checkout, and the sandbox
+holds only `src` and `tsconfig.json` of the checkout the runner is in). The runner checks this before the first paid call, after the version
+calls (the preflight): for each harness it runs, the rule file `<home>/.claude/rules/aimailbox.md` or `<home>/.gemini/config/rules/aimailbox.md`
+must exist on the host and be the one setup writes, and `aimailbox status` must exit 0 inside that harness's sandbox. Any failure stops the
+run before the first session with a message that names the check and the fix (run `aimailbox setup`, or run from the checkout setup was run
+from); it is not retried, and it is a failed preflight, not a failed session (nothing goes to the results or failures file, and it does not
+count toward the stop rule). Whether `aimailbox status` through the launcher works inside the sandbox on a real machine was not measured;
+the preflight is the check.
+
+The runner needs Linux, with these host paths present, because a mount source that is missing is refused and nothing is started. For both
+harnesses: `/etc/ssl`, `/etc/ca-certificates`, `<home>/.bun` and `<home>/.local/bin`; for Claude Code also `<home>/.claude` and
+`<home>/.local/share/claude`; for `agy` also `<home>/.gemini` and `/etc/dbus-1`. Apart from the root-owned system entries (such as
+`/etc/resolv.conf`, which is a link on many machines), each of these must be a real directory, not a symbolic link, that resolves to itself:
+a symlinked `<home>/.bun`, `<home>/.local/bin`, `<home>/.claude` or `<home>/.gemini` is refused, although setup accepts a linked harness
+directory. `--keyring-dir` must be a directory whose parent exists and resolves to itself, and that does not exist yet (the runner creates it
+with mode 0700) or is an existing one owned by you with mode 0700 that is empty or holds only `login.keyring` and `user.keystore`. The
+presence of `dbus-run-session` and `gnome-keyring-daemon` is not checked up front: without them the `agy` sessions fail inside the sandbox.
 
 ## 4. The sandbox
 
 `agy` has no grant narrower than "approve everything" (section 5), so every session of both harnesses runs inside one sandbox, started as
 `pasta ... -- bwrap --die-with-parent ...`:
 
-- A private network namespace through `pasta`: outbound connections and DNS only. No port is forwarded in either direction, except UDP 53 to
-  the host resolver for DNS; the gateway is not mapped to the host's loopback, and the host's abstract unix sockets (for example the X
-  server) are not reachable. This was measured: with
-  `--share-net` alone the sandbox could talk to the owner's X server, and pasta's default port forwarding exposed host loopback services
-  (facts F17 and its addendum).
+- A private network namespace through `pasta`. No port is forwarded in either direction, except UDP 53 to the host resolver for DNS; the
+  gateway is not mapped to the host's loopback, and the host's abstract unix sockets (for example the X server) are not reachable. This was
+  measured: with `--share-net` alone the sandbox could talk to the owner's X server, and pasta's default port forwarding exposed host loopback
+  services (facts F17 and its addendum). It is not "outbound only": outbound connections are not restricted, and services on the host that
+  listen on all interfaces can still be reachable through a host address that is not copied into the sandbox, for example a container bridge
+  address (measured in the final review: a listener on `0.0.0.0` was reachable through the `docker0` address, and refused through
+  `127.0.0.1` and through the main interface's address). A service that must stay private should listen on `127.0.0.1` only.
 - The environment is cleared; only `PATH`, `HOME` and `LANG` are set, with fixed values. Nothing of the caller's environment is passed on.
 - The home directory and `/tmp` are masked with empty tmpfs mounts.
 - What the sandbox can see: read-only system directories (`/usr`, a few `/etc` files); `<home>/.local/bin` and `<home>/.bun` read-only (the
@@ -82,8 +100,14 @@ that does not exist yet (the runner creates it with mode 0700) or an existing on
   `agy` also `/etc/dbus-1` read-only, a scratch brain directory and a scratch conversations directory (the transcripts) inside the overlay, and
   the keyring directory over `<home>/.local/share/keyrings`. Only the work directory and these state directories are writable. The scratch
   root itself, the results file and the failures file are never mounted.
-- The overlays expose everything in the real Claude Code and Antigravity configuration directories: settings, hooks, instructions and
-  credentials. The owner's hooks therefore run inside the sandbox.
+- The overlays expose everything in the real Claude Code and Antigravity configuration directories that is not masked. Only `projects` in
+  `<home>/.claude`, and `brain` and `conversations` in `<home>/.gemini/antigravity-cli`, are masked (replaced by scratch directories of the
+  run). Everything else in those directories is readable by the agent in the sandbox: settings, hooks, instructions, credentials, the
+  prompt history (`history.jsonl`), file history, todos, shell snapshots, and other tools' data and credentials kept under `<home>/.gemini`.
+  In the `agy` sandbox that agent has all approvals and an outbound network. The owner's hooks also run inside the sandbox. Which entries
+  are bound was not narrowed, because an allowlist would need measuring with real sessions; instead the plan the runner prints lists the
+  names (never the contents) of the top-level entries of each of those directories, the masked ones marked. Read that listing before
+  `--yes`.
 - Every mount source is checked on the host before every start, and the runner never mounts anything under `/run/user`, `/run/dbus` or
   `/var/run`, so the owner's session bus is never available.
 - `--die-with-parent`, so killing the outer process takes the sandbox down. Every sandbox runs in its own process group, and the runner kills
@@ -121,8 +145,8 @@ for a login it stops and tells the owner to run the login step.
 
 All commands are run from the root of the checkout.
 
-Show the plan. This starts nothing and writes nothing; it prints the session counts, the sandbox, the grants, the paths, the stop rule, the
-false-alarm stage rule and the exact scoring command:
+Show the plan. This starts nothing and writes nothing; it prints the session counts, the preflight, the sandbox, the names of the entries
+each overlay exposes (section 4), the grants, the paths, the stop rule, the false-alarm stage rule and the exact scoring command:
 
 ```sh
 bun run scripts/dogfood/run.ts
@@ -171,7 +195,9 @@ bun run scripts/dogfood/score.ts natural --since <ISO time> --exclude-root <scra
 The scorer reads the harnesses' own transcripts. It parses every line as JSON, counts a lookup only when it is a shell tool call whose command
 word is `aimailbox` followed by `lookup`, and prints counts, session ids and transcript line numbers only. It never copies transcript text.
 
-The synthetic report shows, per harness and case, and then for both harnesses together as a headline that is never used for a decision:
+The synthetic report shows, per harness, case and harness version (one line `<harness> <arm> <case>, version <version>` each, so a harness
+that updated itself during the run has one line per version), and then for both harnesses together per arm as a headline that is never used
+for a decision:
 
 - the harness versions found in the results file (every record names the version, so a harness that updated itself during the run is visible);
 - the sessions with a lookup, and the sessions that passed `--installed`, each as a count out of the transcripts read, with a 95 percent Wilson
@@ -186,13 +212,16 @@ The synthetic report shows, per harness and case, and then for both harnesses to
 How to compute each rate for ONE harness (proposed; the scorer prints no per-harness total across cases, so add the lines by hand, and never
 use the pooled rows or the totals line for a decision):
 
-- Lookup rate on true defects: add the `sessions with a lookup` counts of the two lines `<harness> defect grid-table` and `<harness> defect
-  quill-build`, and divide by the sum of their `transcripts read` counts (40 per harness when every transcript is found).
-- Version rate: add the `sessions that passed --installed` counts of the same two lines and divide by the same denominator. Do not use the
-  `totals, all sessions` or pooled lines, which also count the controls and the late sessions.
-- False-alarm rate: the `false-alarm stage <harness>` line, from the control sessions (`<harness> control unit-control`) only.
-- The 10 late-trigger sessions (`<harness> late quill-late`) are reported on their own line and are NOT part of the pass decision, unless the
-  owner says otherwise before the run (section 10).
+- Lookup rate on true defects: add the `sessions with a lookup` counts of the lines `<harness> defect grid-table, version <v>` and
+  `<harness> defect quill-build, version <v>` (every version of that harness), and divide by the sum of their `transcripts read` counts (40
+  per harness when every transcript is found). When there is more than one version, say so with the result: the sum spans versions.
+- Version rate: add the `sessions that passed --installed` counts of the same lines and divide by the same denominator. Do not use the pooled
+  lines (`both harnesses, <arm>`), which add the two harnesses together within one arm, or the `totals, all sessions` line, which also adds
+  the arms together (the controls and the late sessions included).
+- False-alarm rate: the `false-alarm stage <harness>` line, from the control sessions (`<harness> control unit-control, version <v>`, every
+  version) only.
+- The 10 late-trigger sessions (`<harness> late quill-late, version <v>`) are reported on their own lines and are NOT part of the pass
+  decision, unless the owner says otherwise before the run (section 10).
 
 The staged false-alarm rule, per harness, never pooled across harnesses:
 
@@ -214,6 +243,8 @@ Read these caveats with every number:
   transcript was never observed, so an `agy` attempt is never labelled `denied`. The labels decide nothing about whether an attempt counts.
 - A true defect is known only by construction: the shims are defective by design, and the control is not. There is no ground truth outside the
   synthetic suite.
+- The sessions of one run are not isolated from each other: all `agy` sessions share one brain directory, and all Claude Code sessions share
+  one `claude.json` and one `projects` directory, so a later session can read the transcripts of earlier synthetic sessions.
 
 ## 9. The natural-use period (optional)
 
@@ -237,14 +268,17 @@ Set these before starting, so the result cannot move the target:
   (`grid-table` and `quill-build`) are the true defects, and the 10 late-trigger sessions are reported separately and do not count toward the
   pass decision;
 - the thresholds. Proposed, per harness and with the rates computed as in section 8:
-  - pass: a lookup rate of at least 70 percent on true defects and a version rate of at least 60 percent;
+  - pass: a lookup rate of at least 70 percent on true defects, a version rate of at least 60 percent, and the false-alarm stage `pass` for
+    that harness;
   - revise the rule: a lookup rate below 50 percent;
   - between 50 and 70 percent lookup the rule is neither passed nor revised: plan 3 waits and the owner decides;
+  - any other combination (for example a lookup rate of at least 70 percent with a version rate below 60 percent, or a false-alarm stage
+    other than `pass`): plan 3 waits and the owner decides (proposed);
   - false alarms: the staged table in section 8 is the ONLY pass, expand and revise rule for false alarms, per harness. The earlier proposal
     of "revise above 10 percent false alarms" is superseded for false alarms (owner's decision of 2026-11-29) and applies to nothing else; the
     proposal of at most 5 percent cannot be demonstrated with this sample, so false alarms are read as an observed rate under the staged rule;
-  - plan 3 also waits on a large gap between the two harnesses (spec 15), and the harnesses are never pooled for a decision, because they run
-    different models.
+  - plan 3 also waits on a large gap between the two harnesses (the local-c design, section 7), and the harnesses are never pooled for a
+    decision, because they run different models.
 
 What the sample can show: with 20 controls per harness, even zero false alarms leaves an upper 95 percent bound near 16 percent (Wilson), and
 about 80 controls with zero alarms would be needed for a bound near 4.6 percent. So the false-alarm threshold is read as an observed rate,
@@ -255,10 +289,15 @@ with the interval printed beside it, under the staged rule: 20 controls first, 4
 - A SIGKILL of the runner cannot be handled and leaves a sandbox running until the harness's own limit ends it (Claude Code by `--max-turns`,
   `agy` by `--print-timeout`); no mechanism was found to prevent it.
 - The agent inside the `agy` sandbox can read the one `agy` credential in the private keyring, as it can in everyday use; the agent inside the
-  Claude Code sandbox can likewise read the Claude Code credentials, and each overlay exposes everything in the real configuration directory
-  (settings, hooks, instructions, credentials), with the owner's hooks running inside the sandbox.
+  Claude Code sandbox can likewise read the Claude Code credentials. Everything in `<home>/.claude` and `<home>/.gemini` that is not masked
+  is readable by the agent in the sandbox, including the prompt history, other tools' data and credentials, with the owner's hooks running
+  inside the sandbox; the owner must read the plan's listing of those names before `--yes` (section 4).
 - Outbound network access is not restricted: an agent with all approvals can use the whole internet and any network the machine can reach,
-  and can send its own credential anywhere it can reach.
+  and can send its own credential, or anything it can read, anywhere it can reach.
+- Services on the host that listen on all interfaces can still be reachable through a host address that is not copied into the sandbox, for
+  example a container bridge address (section 4).
+- The sessions of one run share state: all `agy` sessions share one brain directory and all Claude Code sessions share one `claude.json` and
+  one `projects` directory, so a later session can read earlier synthetic transcripts.
 - Print mode may not behave like an interactive session; this was not measured, and the natural-use period is the only check.
 - The scorer undercounts lookups written in forms it cannot read, and the report says how many shell calls it could not read.
 - The outcome labels `denied` and `not-found` are heuristics over result text that was not fully observed.
