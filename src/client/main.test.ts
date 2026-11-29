@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { NO_TERMINAL_SETUP } from "./setup.ts";
 
 // `main.ts` and `realSeam` are the only code no other test runs: they are exempt from the discipline
 // scan. These tests run the real entry point as a child process over a temporary home directory
@@ -23,6 +24,10 @@ beforeAll(() => {
 afterAll(() => {
 	fs.rmSync(root, { recursive: true, force: true });
 });
+
+// Bun keeps its transpiler cache under HOME: with it off, a home directory the client leaves
+// alone stays empty, and a test can say so
+const NO_BUN_CACHE = { BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
 
 function run(
 	args: string[],
@@ -85,5 +90,48 @@ describe("the process entry over the real seam", () => {
 		expect<unknown>(done.stderr.endsWith("; nothing was changed.\n")).toBe(
 			true,
 		);
+	});
+	test("setup --dry-run: exit 0, the would-create lines for the state directory, the policy and the launcher, and the home directory is still empty", () => {
+		const fresh = fs.mkdtempSync(path.join(root, "dry-"));
+		const done = run(["setup", "--dry-run"], { HOME: fresh, ...NO_BUN_CACHE });
+		expect<unknown>(done.status).toBe(0);
+		expect<unknown>(done.stderr).toBe("");
+		const lines = done.stdout.split("\n");
+		expect<unknown>(lines).toContain(
+			`state directory ${path.join(fresh, ".local", "share", "aimailbox")}: would create`,
+		);
+		expect<unknown>(lines).toContain(
+			`policy ${path.join(fresh, ".config", "aimailbox", "policy.json")}: would create`,
+		);
+		expect<unknown>(lines).toContain(
+			`launcher ${path.join(fresh, ".local", "bin", "aimailbox")}: would create`,
+		);
+		expect<unknown>(fs.readdirSync(fresh)).toEqual([]);
+	});
+
+	test("setup without --dry-run: no terminal, exit 1, the refusal on standard output, nothing is created", () => {
+		const fresh = fs.mkdtempSync(path.join(root, "bare-"));
+		const done = run(["setup"], { HOME: fresh, ...NO_BUN_CACHE });
+		expect<unknown>(done.status).toBe(1);
+		expect<unknown>(done.stdout).toBe(`${NO_TERMINAL_SETUP}\n`);
+		expect<unknown>(done.stderr).toBe("");
+		expect<unknown>(fs.readdirSync(fresh)).toEqual([]);
+	});
+
+	test("uninstall --harness none alone: exit 2 and the usage text, nothing is created", () => {
+		const fresh = fs.mkdtempSync(path.join(root, "usage-"));
+		const done = run(["uninstall", "--harness", "none"], {
+			HOME: fresh,
+			...NO_BUN_CACHE,
+		});
+		expect<unknown>(done.status).toBe(2);
+		expect<unknown>(done.stdout.startsWith("usage: aimailbox")).toBe(true);
+		expect<unknown>(
+			done.stdout.includes(
+				"  aimailbox uninstall [--harness claude|agy|all|none] [--policy] [--store] [--dry-run]",
+			),
+		).toBe(true);
+		expect<unknown>(done.stderr).toBe("");
+		expect<unknown>(fs.readdirSync(fresh)).toEqual([]);
 	});
 });

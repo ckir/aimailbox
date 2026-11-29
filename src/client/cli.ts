@@ -19,13 +19,19 @@ import { allowDirectory, showPolicy } from "./policy-file.ts";
 import { COMMAND_NAME } from "./rule.ts";
 import type { CommandResult, Seam } from "./seam.ts";
 import { BAD_ID, DRAFT_ID, runSend } from "./send.ts";
+import { runSetup } from "./setup.ts";
 import { runStatus } from "./status.ts";
 import { openStore, type Store } from "./store.ts";
+import { runUninstall } from "./uninstall.ts";
 
 // no message of the error: it could hold a path or a piece of a note
 const CLIENT_FAILED = "the client failed unexpectedly; nothing was changed.";
 
-/** The command forms of the Surface table, as the usage text lists them. */
+/**
+ * The command forms of the Surface table, as the usage text lists them. `setup` and `uninstall`
+ * are the human's commands (each checks for a terminal itself); they manage the state directory,
+ * the policy and the store themselves, so neither goes through `withStore`.
+ */
 const FORMS: readonly string[] = [
 	`${COMMAND_NAME} lookup <box-or-name> [--installed <version>] [--group <n>]`,
 	`${COMMAND_NAME} read <L-number>`,
@@ -34,6 +40,8 @@ const FORMS: readonly string[] = [
 	`${COMMAND_NAME} policy show`,
 	`${COMMAND_NAME} policy allow <directory>`,
 	`${COMMAND_NAME} status`,
+	`${COMMAND_NAME} setup [--harness claude|agy|all] [--dry-run]`,
+	`${COMMAND_NAME} uninstall [--harness claude|agy|all|none] [--policy] [--store] [--dry-run]`,
 ];
 
 export const USAGE_TEXT = [
@@ -57,7 +65,15 @@ type Command =
 	| { name: "send"; id: string }
 	| { name: "policy-show" }
 	| { name: "policy-allow"; directory: string }
-	| { name: "status" };
+	| { name: "status" }
+	| { name: "setup"; harness?: "claude" | "agy" | "all"; dryRun: boolean }
+	| {
+			name: "uninstall";
+			harness?: "claude" | "agy" | "all" | "none";
+			policy: boolean;
+			store: boolean;
+			dryRun: boolean;
+	  };
 
 /** `refused` is a command's own refusal of an argument (a ready result); without it, the usage text. */
 type Parsed =
@@ -127,6 +143,17 @@ function parseArguments(
 		}
 	}
 	return out.positionals.length === spec.positionals ? out : undefined;
+}
+
+const SETUP_HARNESSES = ["claude", "agy", "all"] as const;
+const UNINSTALL_HARNESSES = ["claude", "agy", "all", "none"] as const;
+
+/** `value` if it is one of `allowed`, otherwise undefined (the caller tells absent from bad). */
+function oneOf<T extends string>(
+	value: string,
+	allowed: readonly T[],
+): T | undefined {
+	return allowed.find((candidate) => candidate === value);
 }
 
 /** `--group` as a number; anything but plain digits becomes NaN, which `parse` refuses. */
@@ -240,6 +267,51 @@ function parse(argv: readonly string[]): Parsed {
 				? { ok: false }
 				: { ok: true, command: { name: "status" } };
 		}
+		case "setup": {
+			const args = parseArguments(rest, {
+				positionals: 0,
+				values: ["--harness"],
+				switches: ["--dry-run"],
+			});
+			if (args === undefined) return { ok: false };
+			const command: Command = {
+				name: "setup",
+				dryRun: args.switches.has("--dry-run"),
+			};
+			const given = args.values.get("--harness");
+			if (given !== undefined) {
+				// a value outside the set is a usage error, and the token is not echoed
+				const harness = oneOf(given, SETUP_HARNESSES);
+				if (harness === undefined) return { ok: false };
+				command.harness = harness;
+			}
+			return { ok: true, command };
+		}
+		case "uninstall": {
+			const args = parseArguments(rest, {
+				positionals: 0,
+				values: ["--harness"],
+				switches: ["--policy", "--store", "--dry-run"],
+			});
+			if (args === undefined) return { ok: false };
+			const command: Command = {
+				name: "uninstall",
+				policy: args.switches.has("--policy"),
+				store: args.switches.has("--store"),
+				dryRun: args.switches.has("--dry-run"),
+			};
+			const given = args.values.get("--harness");
+			if (given !== undefined) {
+				const harness = oneOf(given, UNINSTALL_HARNESSES);
+				if (harness === undefined) return { ok: false };
+				command.harness = harness;
+			}
+			// `--harness none` removes no harness file: with neither --policy nor --store nothing is left to do
+			if (command.harness === "none" && !command.policy && !command.store) {
+				return { ok: false };
+			}
+			return { ok: true, command };
+		}
 		default:
 			return { ok: false };
 	}
@@ -309,6 +381,20 @@ async function dispatch(
 		case "policy-allow":
 			// human only: the terminal check lives in allowDirectory
 			return allowDirectory(seam, command.directory);
+		case "setup":
+			// not `withStore`: setup creates the state directory itself
+			return runSetup(seam, {
+				dryRun: command.dryRun,
+				...(command.harness === undefined ? {} : { harness: command.harness }),
+			});
+		case "uninstall":
+			// not `withStore`: uninstall counts the store read-only and removes it itself
+			return runUninstall(seam, {
+				policy: command.policy,
+				store: command.store,
+				dryRun: command.dryRun,
+				...(command.harness === undefined ? {} : { harness: command.harness }),
+			});
 	}
 }
 
