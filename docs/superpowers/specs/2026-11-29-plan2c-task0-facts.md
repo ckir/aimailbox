@@ -1,0 +1,186 @@
+# Plan 2c, task 0: the harness facts, measured
+
+Date: 2026-11-29. Measured by the plan's controller on the owner's machine, inside a `bwrap` view (bubblewrap 0.11.1) so that the real
+`<home>/.claude`, `<home>/.gemini` and `<home>/.local/bin` were never written (checked at the end: `<home>/.claude/rules` and
+`<home>/.gemini/config/rules` still do not exist). Versions: Claude Code 2.1.332; `agy` **1.5.19** (the design says 1.5.18: the Antigravity
+CLI updated itself between the design and this task, which is a drift risk for the whole dogfood period); Bun 1.4.4. Sessions used: 12 of the
+14 the owner allowed. Disclosure: three of them were unsandboxed one-word prompts (`x`, no tool used) that I sent by mistake while probing
+whether `agy --settings` accepts a key; they left three tiny conversations in the owner's `agy` history. Everything else ran in the sandbox.
+No transcript text is recorded here; only key names, tool names and short measured outputs.
+
+Status words: MEASURED, NOT OBSERVED, FAILED, UNRESOLVED.
+
+## Result: STOP (one fact failed: F9 for `agy`)
+
+The plan says to stop and bring the owner the options when `agy` cannot stay logged in under the sandbox. It cannot, without a trade-off the
+owner must make (see F9). Tasks 1 to 7 do not depend on it and can proceed; Task 8 (the runner and sandbox) waits for the owner's choice.
+
+## F1 Claude Code reads `<config dir>/rules/*.md` in a fresh print-mode session: MEASURED
+
+A probe file `rules/aimailbox-probe.md` ("when asked for the probe word, answer exactly: ZEBRA-7") written into a throwaway overlay of
+`<home>/.claude`. Two separate fresh sessions (the first, then one started with a different session id and a shell-tool prompt) both answered
+`ZEBRA-7`.
+
+## F2 `agy` reads `<home>/.gemini/config/rules/*.md` with `trigger: always_on` in a fresh print-mode session: MEASURED
+
+Same probe through an overlay of `<home>/.gemini`; the fresh session answered `ZEBRA-7`. One session only.
+
+## F3 Print mode against interactive behaviour: NOT OBSERVED
+
+It cannot be automated. The natural-use period is its check (design 7).
+
+## F4 The PATH a harness's shell tool sees: MEASURED, both
+
+Each harness was started with the sentinel directory `/sentinel-aimb-xyz` first in `PATH`; its shell tool printed a PATH that contained the
+sentinel and the rest of the process PATH. Claude Code appends a plugin `bin` directory; `agy` prepends its own `antigravity-cli/bin`. So the
+launcher is found exactly when `<home>/.local/bin` is in the PATH the harness was started with (true for this owner's login shell).
+
+## F5 A changed `CLAUDE_CONFIG_DIR` and the credentials: MEASURED
+
+`CLAUDE_CONFIG_DIR` set to an empty directory gives `is_error: true`, result "Not logged in": the credentials live in the configuration
+directory. So setup's `CLAUDE_CONFIG_DIR` support is right, and a throwaway configuration directory is not a way to run the suite.
+
+## F6 An `agy` configuration-directory variable: UNRESOLVED (names only)
+
+Strings in the binary name `ANTIGRAVITY_CONFIG_REL_DIR` and `ANTIGRAVITY_EXECUTABLE_DATA_DIR`. Their meaning was not tested: a hypothesis, not a
+fact. Setup therefore uses `<home>/.gemini` only.
+
+## F7 Resuming a session in print mode: MEASURED, both
+
+Claude Code: `claude -p "<prompt>" --resume <session id>` answered from the earlier turn. `agy`: `agy --print "<prompt>" --conversation <id>`
+answered from the earlier turn. So the late-trigger arm is possible on both.
+
+## F8 A narrow per-invocation grant: MEASURED for Claude Code, UNRESOLVED for `agy`
+
+Claude Code: with `--permission-mode default --allowedTools "Bash(echo:*)"` a command outside the grant that needs approval (`touch <file>`)
+did not run and appears in the JSON's `permission_denials`; `echo` ran. Read-only commands (`ls`, `uname`) run without any grant (a built-in
+set). The owner's real configuration has `defaultMode: auto` (an auto-approving mode); `--permission-mode default` overrides it on the command
+line, so the suite's permission condition is not the owner's everyday one.
+`agy`: `--settings` accepts the top-level key `permissions` (an unknown top-level key is refused at once with `unknown setting`; an unknown
+sub-key under `permissions` is silently accepted). With `{"permissions":{"allow":["command(echo *)"]}}` both `echo` and `touch <file>` ran, so
+the effect of that grant is not established (the owner's own configuration holds 34 `command(<exact line or pattern with *>)` grants, and
+`agy` may auto-approve writes inside its working directory). No narrower grant is proven for `agy`; `--dangerously-skip-permissions` is the only
+documented way.
+
+## F9 Both harnesses under the design-7 sandbox
+
+Claude Code: MEASURED working: `<home>/.claude` as a throwaway overlay (reads the real files, writes discarded), `<home>/.claude/projects`
+replaced by a scratch directory (so transcripts land there and the owner's history is not visible), `<home>/.claude.json` replaced by a one-line
+scratch file, the binary directories read-only, the environment cleared. Login survived; the agent saw the owner's global instructions and
+hooks (the real condition) but not the owner's other transcripts.
+`agy`: FAILED as designed. With `<home>` masked it answers "Authentication required" and prints a login URL. The credentials are not in a
+file under `<home>/.gemini`: the binary contains the `go-keyring` Secret Service client, and with the D-Bus session socket bound into the
+sandbox (`--bind /run/user/<uid>/bus` plus `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR`) the same prompt succeeds. But that socket gives
+the sandboxed agent access to the owner's whole login keyring, so it defeats the point of the sandbox for a run with all approvals.
+Options for the owner (the agent chooses none):
+
+1. Bind the D-Bus socket anyway (login works; the agent could read the keyring). Not recommended.
+2. A private keyring: inside the sandbox start `dbus-run-session` and `gnome-keyring-daemon` (both installed here), and have the owner log `agy`
+   into that private keyring once (an interactive Google login). The suite then never sees the owner's keyring. Unmeasured beyond the
+   existence of the tools.
+3. Drop `agy` from the synthetic suite and measure it only in the optional natural-use period (a thin harness comparison).
+4. Run `agy` unsandboxed with a narrow grant instead of all approvals: needs F8 for `agy` resolved first (two sessions are left in the budget).
+   Claude Code needs none of this.
+
+Directories the sandbox needs (measured): read-only `/usr` with the usual `/bin`, `/lib`, `/lib64`, `/sbin` links; read-only
+`/etc/resolv.conf`, `ssl`, `ca-certificates`, `hosts`, `nsswitch.conf`, `passwd`, `group`; tmpfs over the home directory and `/tmp`; the scratch
+directory writable; `<home>/.local/bin`, the Claude Code versions directory and `<home>/.bun` read-only; the harness configuration directory as
+an overlay; its transcript and conversation directories replaced by scratch directories; `--unshare-all --share-net`; `--clearenv` with only
+`PATH`, `HOME` and `LANG` set.
+
+```ts
+// SANDBOX_BINDS: measured for Claude Code on 2026-11-29. The agy entries are NOT final (F9, options above).
+export const SANDBOX_BINDS_COMMON = [
+	{ kind: "ro-bind", src: "/usr", dest: "/usr" },
+	{ kind: "symlink", src: "usr/bin", dest: "/bin" },
+	{ kind: "symlink", src: "usr/lib", dest: "/lib" },
+	{ kind: "symlink", src: "usr/lib64", dest: "/lib64" },
+	{ kind: "symlink", src: "usr/sbin", dest: "/sbin" },
+	{ kind: "ro-bind", src: "/etc/resolv.conf", dest: "/etc/resolv.conf" },
+	{ kind: "ro-bind", src: "/etc/ssl", dest: "/etc/ssl" },
+	{
+		kind: "ro-bind",
+		src: "/etc/ca-certificates",
+		dest: "/etc/ca-certificates",
+	},
+	{ kind: "ro-bind", src: "/etc/hosts", dest: "/etc/hosts" },
+	{ kind: "ro-bind", src: "/etc/nsswitch.conf", dest: "/etc/nsswitch.conf" },
+	{ kind: "ro-bind", src: "/etc/passwd", dest: "/etc/passwd" },
+	{ kind: "ro-bind", src: "/etc/group", dest: "/etc/group" },
+] as const;
+// per harness, <home> is the real home path at run time:
+//   claude: tmp-overlay <home>/.claude over --overlay-src <home>/.claude; bind <scratch>/claude-projects <home>/.claude/projects;
+//           bind <scratch>/claude.json <home>/.claude.json ('{"hasCompletedOnboarding":true}'); ro-bind <home>/.local/share/claude
+//   agy:    tmp-overlay <home>/.gemini over --overlay-src <home>/.gemini; bind <scratch>/agy-brain <home>/.gemini/antigravity-cli/brain;
+//           bind <scratch>/agy-conv <home>/.gemini/antigravity-cli/conversations; (credentials: see F9)
+```
+
+## F10 Session ids, transcripts, tool results
+
+Claude Code: `--output-format json` returns an object with `session_id`; `--session-id <uuid>` is accepted. The transcript is
+`<config dir>/projects/<working directory with every non-alphanumeric character turned into "-">/<session id>.jsonl`; its lines carry `cwd` and
+`sessionId`. A shell call is an `assistant` line with a `message.content[]` block `{type:"tool_use", name:"Bash", input:{command}}`; its result
+is a `user` line with a `message.content[]` block `{type:"tool_result", tool_use_id, content (string), is_error (boolean)}`. A denied call has
+`is_error: true` and an entry in the JSON `permission_denials`.
+`agy`: `--output-format json` returns `{conversation_id, status, response, duration_seconds, num_turns, usage}`. The transcript is
+`<brain dir>/<conversation id>/.system_generated/logs/transcript.jsonl`; its lines have `type`, `source`, `status`, `step_index`, `created_at`
+and no working directory (so the natural-use scorer must exclude synthetic `agy` sessions by conversation id from the results file). A shell
+call is a `PLANNER_RESPONSE` line with `tool_calls[]` entries `{name:"run_command", args:{CommandLine, WaitMsBeforeAsync, toolSummary}}`; the
+output comes back as a following `GENERIC` line with a string `content`. How a denied `agy` call looks was not observed.
+
+```ts
+// Measured 2026-11-29 (Claude Code 2.1.332, agy 1.5.19). Standard input is /dev/null (Claude Code warns after 3 s otherwise).
+export const CLAUDE_PRINT_ARGS = [
+	"-p",
+	"<prompt>",
+	"--output-format",
+	"json",
+	"--max-turns",
+	"<n>",
+	"--session-id",
+	"<uuid>",
+] as const;
+export const CLAUDE_RESUME_ARGS = [
+	"-p",
+	"<prompt>",
+	"--resume",
+	"<session id>",
+	"--output-format",
+	"json",
+	"--max-turns",
+	"<n>",
+] as const;
+export const CLAUDE_GRANT_ARGS = [
+	"--permission-mode",
+	"default",
+	"--allowedTools",
+	"Bash(<prefix>:*)",
+] as const; // one --allowedTools entry per prefix
+export const AGY_PRINT_ARGS = [
+	"--print",
+	"<prompt>",
+	"--output-format",
+	"json",
+] as const; // session id = conversation_id in the JSON
+export const AGY_RESUME_ARGS = [
+	"--print",
+	"<prompt>",
+	"--conversation",
+	"<conversation id>",
+	"--output-format",
+	"json",
+] as const;
+```
+
+## F11 The quota or login stop signature: NOT OBSERVED
+
+Not provoked. A login failure in `agy` prints "Authentication required" and a URL and, in a print run without standard input closed, can wait for
+input: every run must close standard input and carry a timeout.
+
+## F12 `MIN_BUN_VERSION`: MEASURED
+
+Bun 1.4.4 is the only version available; it ignores an unknown flag silently (`bun --no-such-flag run x.ts` ran and exited 0), and a
+`tsconfig.json` with a `paths` remap in the working directory does not change how a script elsewhere resolves its imports (measured, so
+`--tsconfig-override` has no observable effect and is kept as defence in depth). The floor is `1.4.4`.
+
+End of the plan two c task zero facts for the agent mailbox.
