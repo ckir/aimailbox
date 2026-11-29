@@ -10,7 +10,7 @@ No transcript text is recorded here; only key names, tool names and short measur
 
 Status words: MEASURED, NOT OBSERVED, FAILED, UNRESOLVED.
 
-## Result: STOP (one fact failed: F9 for `agy`)
+## Result: STOP (one fact failed: F9 for `agy`), then RESOLVED with the owner (private keyring, see "F9 addendum")
 
 The plan says to stop and bring the owner the options when `agy` cannot stay logged in under the sandbox. It cannot, without a trade-off the
 owner must make (see F9). Tasks 1 to 7 do not depend on it and can proceed; Task 8 (the runner and sandbox) waits for the owner's choice.
@@ -81,6 +81,25 @@ Options for the owner (the agent chooses none):
 3. Drop `agy` from the synthetic suite and measure it only in the optional natural-use period (a thin harness comparison).
 4. Run `agy` unsandboxed with a narrow grant instead of all approvals: needs F8 for `agy` resolved first (two sessions are left in the budget).
    Claude Code needs none of this.
+
+### F9 addendum: the private keyring (decided by the owner, then MEASURED working, 2026-11-29)
+
+The owner chose option 2. Inside the sandbox, `dbus-run-session` starts a private session bus and `gnome-keyring-daemon --unlock
+--components=secrets` provides a private Secret Service; the owner's real keyring and bus are not visible. Measured details:
+
+- With an EMPTY unlock password the daemon keeps the collection in memory only: an `agy` login made in one sandbox run was gone in the next.
+- With a NON-EMPTY unlock password (a fixed constant for this private keyring; it protects nothing but the one credential) the daemon writes
+  `login.keyring` and `user.keystore` into the bound directory `<home>/.local/share/keyrings`. Bound to a scratch directory (mode 0700) they
+  persist: after one interactive login, a fresh sandbox run (new bus, new daemon, same directory) answered `ok` without asking again.
+- The login is interactive and is the owner's: `agy --print` prints a Google URL, waits 60 seconds, and accepts the authorization code pasted on
+  standard input. The sandbox has no display, so the owner opens the URL by hand and pastes the code. The run must therefore have a terminal for
+  that step; a login failure prints "Authentication required" and exits.
+- Extra binds this needs: read-only `/etc/dbus-1`; the keyring directory read-write at `<home>/.local/share/keyrings`. (`/etc/gnome-keyring` does
+  not exist here: do not bind it.) Sessions used by the whole of Task 0: 15 (the owner approved the extra ones).
+- Residual risk, stated to the owner: the sandboxed agent can read the one `agy` credential in the private keyring, as it can in everyday use.
+  So the runner's agy stage is: start the private bus and keyring (constant password, keyring directory chosen by `--keyring-dir`, default under the
+  scratch root, so a reboot or a fresh scratch root means one new login), check that `agy` answers, and when it asks for a login stop with a message
+  telling the owner to run the login step in a terminal. Never bind the owner's bus socket.
 
 Directories the sandbox needs (measured): read-only `/usr` with the usual `/bin`, `/lib`, `/lib64`, `/sbin` links; read-only
 `/etc/resolv.conf`, `ssl`, `ca-certificates`, `hosts`, `nsswitch.conf`, `passwd`, `group`; tmpfs over the home directory and `/tmp`; the scratch
