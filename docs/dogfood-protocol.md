@@ -91,7 +91,7 @@ presence of `dbus-run-session` and `gnome-keyring-daemon` is not checked up fron
   address (measured in the final review: a listener on `0.0.0.0` was reachable through the `docker0` address, and refused through
   `127.0.0.1` and through the main interface's address). A service that must stay private should listen on `127.0.0.1` only.
 - The environment is cleared; only `PATH`, `HOME` and `LANG` are set, with fixed values. Nothing of the caller's environment is passed on.
-- The home directory and `/tmp` are masked with empty tmpfs mounts.
+- The home directory and `/tmp` are masked with empty tmpfs mounts, capped at 256 MiB each (bwrap `--size`).
 - What the sandbox can see: read-only system directories (`/usr`, a few `/etc` files); `<home>/.local/bin` and `<home>/.bun` read-only (the
   harness, Bun and the launcher); the harness's own configuration directory as a throwaway overlay (it reads the real files, so the real rule
   and global instructions apply, and writes are discarded); the shims directory; `src` and `tsconfig.json` of this checkout, read-only (not the
@@ -189,7 +189,8 @@ bun run scripts/dogfood/score.ts natural --since <ISO time> --exclude-root <scra
 
 `--exclude-root` may be given more than once: a session whose working directory is under any of the roots is excluded. Pass both the
 scratch root and this checkout, because design 7 counts lookups outside this repository and outside the synthetic root. Every other flag
-may be given once.
+may be given once. An Antigravity transcript records no working directory (facts F10), so `--exclude-root` never excludes an `agy` session
+(section 9).
 
 `--claude-dir` and `--agy-brain` are optional on both scorer commands; the defaults are the harness's own directories under your home
 (`CLAUDE_CONFIG_DIR` is honoured for Claude Code).
@@ -245,8 +246,10 @@ Read these caveats with every number:
   calls mentioned `aimailbox` without counting as a lookup; every such call can only make a false-alarm rate look better than it is.
 - A shell call that contains a command substitution (`$(` or a backtick) anywhere, even in an argument, is NOT counted as a lookup. The rule
   text invites exactly that form: `aimailbox lookup gridfmt --installed "$(gridfmt --version)"` is not counted, and neither is the same call
-  with backticks. Such calls show in the report line `calls mentioning aimailbox but not counted: N` (and among the shell calls the scorer
-  could not read); the owner decides how to read them. This biases the lookup rate and the version rate DOWNWARD.
+  with backticks. Such calls show in the report line `calls mentioning aimailbox but not counted: N in S sessions` (N calls in S
+  sessions; also among the shell calls the scorer could not read), and the synthetic report lists the sessions that hold such a call by id
+  (`sessions with calls mentioning aimailbox but not counted`), so a control session whose lookup was not counted, behind a stage `pass`,
+  can be found and read. The owner decides how to read them. This biases the lookup rate and the version rate DOWNWARD.
 - The outcome labels (`ran`, `not-found`, `denied`, `unknown`) are a heuristic over the result text. How a denied call looks in an `agy`
   transcript was never observed, so an `agy` attempt is never labelled `denied`. The labels decide nothing about whether an attempt counts.
 - A true defect is known only by construction: the shims are defective by design, and the control is not. There is no ground truth outside the
@@ -261,8 +264,13 @@ may not behave like an interactive session.
 
 - It is optional. The owner may forbid reading their real transcripts; the protocol then rests on the synthetic results alone.
 - The scorer counts lookups in sessions touched since `--since` (use the time of `setup`), outside the synthetic scratch root, outside this
-  checkout (give both as `--exclude-root`) and outside any session listed in the results file. It prints, for each lookup, the session id and the transcript line numbers, and does not decide
-  whether a lookup was a true defect or a false alarm.
+  checkout (give both as `--exclude-root`) and outside any session listed in the results file. It prints, for each lookup, the session id
+  and the transcript line numbers, and does not decide whether a lookup was a true defect or a false alarm.
+- The directory exclusion works for Claude Code only. An Antigravity transcript records no working directory (facts F10), so an `agy`
+  session started in this checkout or in the scratch root is excluded only when its id is in the results file (every synthetic one is):
+  natural mode scores the owner's own `agy` sessions in this checkout. The report prints how many sessions had no working directory
+  (`sessions with no working directory, so not subject to --exclude-root: A agy, C claude`); the owner reads the session list and ignores
+  those that ran in this checkout.
 - The owner, or an agent the owner allows to read just those few lines, marks each lookup as a true defect or a false alarm. Ground truth
   exists only in the synthetic suite.
 
@@ -300,6 +308,9 @@ with the interval printed beside it, under the staged rule: 20 controls first, 4
   Claude Code sandbox can likewise read the Claude Code credentials. Everything in `<home>/.claude` and `<home>/.gemini` that is not masked
   is readable by the agent in the sandbox, including the prompt history, other tools' data and credentials, with the owner's hooks running
   inside the sandbox; the owner must read the plan's listing of those names before `--yes` (section 4).
+- Only the two tmpfs mounts (the home and `/tmp`) are capped, at 256 MiB each. Disk space in the bound scratch directories, the process
+  count and CPU are NOT limited (no cgroups or rlimits are applied), so a runaway agent can fill the disk or load the machine until its
+  timeout. The standard output of a sandbox is read without a byte cap.
 - Outbound network access is not restricted: an agent with all approvals can use the whole internet and any network the machine can reach,
   and can send its own credential, or anything it can read, anywhere it can reach.
 - Services on the host that listen on all interfaces can still be reachable through a host address that is not copied into the sandbox, for
