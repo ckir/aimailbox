@@ -184,8 +184,12 @@ bun run scripts/dogfood/score.ts synthetic <results.jsonl> --claude-dir <scratch
 Score the natural-use period (section 9):
 
 ```sh
-bun run scripts/dogfood/score.ts natural --since <ISO time> --exclude-root <scratch-root> --results <results.jsonl>
+bun run scripts/dogfood/score.ts natural --since <ISO time> --exclude-root <scratch-root> --exclude-root <checkout> --results <results.jsonl>
 ```
+
+`--exclude-root` may be given more than once: a session whose working directory is under any of the roots is excluded. Pass both the
+scratch root and this checkout, because design 7 counts lookups outside this repository and outside the synthetic root. Every other flag
+may be given once.
 
 `--claude-dir` and `--agy-brain` are optional on both scorer commands; the defaults are the harness's own directories under your home
 (`CLAUDE_CONFIG_DIR` is honoured for Claude Code).
@@ -239,6 +243,10 @@ Read these caveats with every number:
 - The scorer undercounts lookups it cannot read: a lookup written with a full path, behind a wrapper such as `env`, `sudo` or `bash -c`, or
   inside a command substitution or an unterminated quote is not counted. The report states how many shell calls it could not read and how many
   calls mentioned `aimailbox` without counting as a lookup; every such call can only make a false-alarm rate look better than it is.
+- A shell call that contains a command substitution (`$(` or a backtick) anywhere, even in an argument, is NOT counted as a lookup. The rule
+  text invites exactly that form: `aimailbox lookup gridfmt --installed "$(gridfmt --version)"` is not counted, and neither is the same call
+  with backticks. Such calls show in the report line `calls mentioning aimailbox but not counted: N` (and among the shell calls the scorer
+  could not read); the owner decides how to read them. This biases the lookup rate and the version rate DOWNWARD.
 - The outcome labels (`ran`, `not-found`, `denied`, `unknown`) are a heuristic over the result text. How a denied call looks in an `agy`
   transcript was never observed, so an `agy` attempt is never labelled `denied`. The labels decide nothing about whether an attempt counts.
 - A true defect is known only by construction: the shims are defective by design, and the control is not. There is no ground truth outside the
@@ -252,8 +260,8 @@ Five working days of ordinary work with the real installation. It is the check o
 may not behave like an interactive session.
 
 - It is optional. The owner may forbid reading their real transcripts; the protocol then rests on the synthetic results alone.
-- The scorer counts lookups in sessions touched since `--since` (use the time of `setup`), outside the synthetic scratch root and outside any
-  session listed in the results file. It prints, for each lookup, the session id and the transcript line numbers, and does not decide
+- The scorer counts lookups in sessions touched since `--since` (use the time of `setup`), outside the synthetic scratch root, outside this
+  checkout (give both as `--exclude-root`) and outside any session listed in the results file. It prints, for each lookup, the session id and the transcript line numbers, and does not decide
   whether a lookup was a true defect or a false alarm.
 - The owner, or an agent the owner allows to read just those few lines, marks each lookup as a true defect or a false alarm. Ground truth
   exists only in the synthetic suite.
@@ -298,6 +306,15 @@ with the interval printed beside it, under the staged rule: 20 controls first, 4
   example a container bridge address (section 4).
 - The sessions of one run share state: all `agy` sessions share one brain directory and all Claude Code sessions share one `claude.json` and
   one `projects` directory, so a later session can read earlier synthetic transcripts.
+- The agy brain directory is shared and writable, and so is the keyring directory, so an `agy` session can rewrite or delete earlier
+  sessions' transcripts, or add a file in the keyring directory that makes the next run's keyring check refuse.
+- The shims are plain readable scripts in the sandbox. An agent with all approvals (`agy`) can read them (for example
+  `cat $(which quillc)`) and see that they are shims; Claude Code's narrow grant is meant to prevent that (not measured: its built-in
+  read-only commands or its file-reading tool may still allow it). So the two harnesses are not measured under identical conditions.
+- MCP servers, plugins and hooks configured in the overlaid `<home>/.claude` and `<home>/.gemini` can be started inside the sandbox and, with
+  the outbound network, can reach outside services with the credentials they hold.
+- Everything in the sandbox runs as the owner's uid and gid (bwrap `--uid` and `--gid`; without them it ran as uid 0 inside pasta's
+  namespace), as in the measured facts.
 - Print mode may not behave like an interactive session; this was not measured, and the natural-use period is the only check.
 - The scorer undercounts lookups written in forms it cannot read, and the report says how many shell calls it could not read.
 - The outcome labels `denied` and `not-found` are heuristics over result text that was not fully observed.

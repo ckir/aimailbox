@@ -100,6 +100,10 @@ The owner chose option 2. Inside the sandbox, `dbus-run-session` starts a privat
   So the runner's agy stage is: start the private bus and keyring (constant password, keyring directory chosen by `--keyring-dir`, default under the
   scratch root, so a reboot or a fresh scratch root means one new login), check that `agy` answers, and when it asks for a login stop with a message
   telling the owner to run the login step in a terminal. Never bind the owner's bus socket.
+- pasta + bwrap without --uid/--gid runs as uid 0; with them as the owner (measured 2026-11-29). Measured with a harmless
+  `pasta --config-net -t none -u none -T none -U 53 --no-map-gw -- bwrap ... --unshare-all --share-net [--uid <uid> --gid <gid>] -- /usr/bin/id`:
+  without the two options `id` printed `uid=0(root) gid=0(root)`, with them `uid=<owner uid>(<owner>) gid=<owner gid>(<owner>)`, as plain
+  bwrap does; a file written from inside into a bound writable directory was owned by the owner's uid on the host in both cases (`stat -c %u`).
 
 Directories the sandbox needs (measured): read-only `/usr` with the usual `/bin`, `/lib`, `/lib64`, `/sbin` links; read-only
 `/etc/resolv.conf`, `ssl`, `ca-certificates`, `hosts`, `nsswitch.conf`, `passwd`, `group`; tmpfs over the home directory and `/tmp`; the scratch

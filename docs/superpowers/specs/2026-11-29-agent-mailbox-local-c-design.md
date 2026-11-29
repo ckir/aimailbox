@@ -285,3 +285,4 @@ The body above is kept as approved; these points correct it. Where they differ, 
 7. A seam throw in setup or uninstall stops at that item: the outcome lines so far are printed, then one fixed line
    `stopped at <label>: ...`, exit 3 (the generic 'the client failed unexpectedly; nothing was changed' line applies only to a throw before
    any item ran).
+8. The sandbox runs as the owner's uid: `--uid/--gid` are passed to bwrap (facts F9 addendum).
