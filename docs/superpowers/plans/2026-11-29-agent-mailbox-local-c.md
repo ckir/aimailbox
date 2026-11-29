@@ -171,7 +171,7 @@ with a final line feed.
 - [ ] **Step 2: Run** `bun test src/client/launcher.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement** `launcher.ts` as specified (pure; no I/O).
 - [ ] **Step 4: Run** the file and `bun test src/client/cli.test.ts` (scan). Expected: pass.
-- [ ] **Step 5: Mutants:** drop `--no-env-file` (the `.env` assertion fails); drop `--config=/dev/null` (the preload marker appears); drop `--tsconfig-override` and add a hostile `tsconfig.json` in the working directory with a `paths` entry that remaps an import of the stub: the stub prints the remapped value, the test fails (add this fixture if it is not already in the hostile directory).
+- [ ] **Step 5: Mutants:** drop `--no-env-file` (the `.env` assertion fails); drop `--config=/dev/null` (the preload marker appears); dropping `--tsconfig-override` has NO test that can fail, and that is recorded, not hidden: MEASURED 2026-11-29 (Bun 1.4.4), a `tsconfig.json` with a `paths` remap in the working directory does not change how a script in another directory resolves its imports (plain `bun run /other/main.ts` printed the checkout's own value), so the flag is defence in depth the design asks for. Put one comment saying so above the flag's line in `launcher.ts` and in the launcher test file; do not add a vacuous test for it.
 - [ ] **Step 6: fmt, lint, typecheck; commit** `feat: the launcher text, with the Bun isolation flags proven against a hostile directory`.
 
 ---
