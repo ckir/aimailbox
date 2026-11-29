@@ -146,7 +146,10 @@ for a login it stops and tells the owner to run the login step.
 All commands are run from the root of the checkout.
 
 Show the plan. This starts nothing and writes nothing; it prints the session counts, the preflight, the sandbox, the names of the entries
-each overlay exposes (section 4), the grants, the paths, the stop rule, the false-alarm stage rule and the exact scoring command:
+each overlay exposes (section 4), the grants, the paths, the stop rule, the false-alarm stage rule and the exact scoring command. Without
+`--yes` the plan is built only from what can be shown without writing: the scratch-layout, mount, keyring and rule-file checks do not run
+(they run with `--yes`, always before the first paid call, so a refusal there costs no session), and the session counts are the planned
+counts, not what remains after a resume (with a `results.jsonl` that already holds every session, `--yes` prints `nothing to run`):
 
 ```sh
 bun run scripts/dogfood/run.ts
@@ -247,8 +250,8 @@ Read these caveats with every number:
 - A shell call that contains a command substitution (`$(` or a backtick) anywhere, even in an argument, is NOT counted as a lookup. The rule
   text invites exactly that form: `aimailbox lookup gridfmt --installed "$(gridfmt --version)"` is not counted, and neither is the same call
   with backticks. Such calls show in the report line `calls mentioning aimailbox but not counted: N in S sessions` (N calls in S
-  sessions; also among the shell calls the scorer could not read), and the synthetic report lists the sessions that hold such a call by id
-  (`sessions with calls mentioning aimailbox but not counted`), so a control session whose lookup was not counted, behind a stage `pass`,
+  sessions; also among the shell calls the scorer could not read), and both the synthetic and the natural report list the sessions that
+  hold such a call by id (`sessions with calls mentioning aimailbox but not counted`), so a control session whose lookup was not counted, behind a stage `pass`,
   can be found and read. The owner decides how to read them. This biases the lookup rate and the version rate DOWNWARD.
 - The outcome labels (`ran`, `not-found`, `denied`, `unknown`) are a heuristic over the result text. How a denied call looks in an `agy`
   transcript was never observed, so an `agy` attempt is never labelled `denied`. The labels decide nothing about whether an attempt counts.
