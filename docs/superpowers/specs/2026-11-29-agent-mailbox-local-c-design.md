@@ -50,7 +50,7 @@ arguments; 3 the client's own failure. Texts are fixed words plus validated valu
   section 2; an agent must not run these). My call.
 - Output: one line per item, in a fixed order, each `<item>: <outcome>` with outcome one of `created`, `updated`, `unchanged`, `removed`,
   `absent`, `kept`, `refused (<reason>)`, `would create` and the like under `--dry-run`; then `next:` lines (one per need, in a fixed order) only when something needs the human
-  (the PATH warning; the check of a written launcher, 4.2). When no harness is found it says so and still installs the launcher and the policy (the launcher is useful to
+  (the PATH warning; the check of a written launcher, 4.2; what to fix for each refusal that needs the human, 4.1). When no harness is found it says so and still installs the launcher and the policy (the launcher is useful to
   a human and to `bunx`-less runs); exit 0. My call.
 
 ### 4.1 What is installed, and where
@@ -101,7 +101,7 @@ proves the launcher ignores it. The plan 5 hook entry point needs the same flags
 not be run from a repository you do not trust. `<bun>` is the absolute path of the bun that runs
 setup, `<main.ts>` the absolute path of this checkout's `src/client/main.ts`, both from the seam (4.4), and `<checkout>` is three
 `dirname` steps above `<main.ts>`; all three paths are quoted with `shellQuote`, and if any cannot be quoted safely the launcher is `refused
-(unsafe path)` and nothing else is affected. After writing it, setup checks that the bin directory is in `PATH`; if not, it prints a `next:`
+(unsafe path)`; the rule files are then refused with it (4.1), and the policy and the state directory are not affected. After writing it, setup checks that the bin directory is in `PATH`; if not, it prints a `next:`
 line naming the directory. An older Bun would drop the isolation without a word (Bun ignores an unknown flag: MEASURED 2026-11-29, `bun
 --no-such-flag run x.ts` ran and exited 0), so setup refuses the launcher (`refused (bun too old)`) unless the running bun's version is at
 least a constant that task 0 sets from measurement. When the launcher was created or updated, it prints a `next:` line asking the human to run `aimailbox status` in a new shell,
@@ -111,7 +111,8 @@ because setup does not execute the launcher itself.
 
 Removes, per harness chosen, only own rule files; then the launcher if it is ours AND no own rule file remains in either harness's location
 (so `uninstall --harness claude` leaves the launcher, reported `kept (an own rule file remains: agy)` naming each harness whose own rule file
-remains, and only a run that leaves no own rule file removes it; `--harness none` always keeps it); then prints each outcome. It never removes a directory (a rules directory may hold the human's other files, and setup
+remains, and only a run that leaves no own rule file removes it; `--harness none` always keeps it, reported `kept (--harness none)`, and `uninstall --harness none` with neither `--policy` nor `--store` has
+nothing to do and is a usage error, exit 2); then prints each outcome. It never removes a directory (a rules directory may hold the human's other files, and setup
 cannot know whether it created one), so a round trip can leave empty directories. It keeps the policy, the state directory and the local store
 unless `--policy` or `--store` is named, each deleting only a regular file at its path (never a link or a directory; no marker is needed because
 the flag is the explicit ask): the policy, which may hold the human's own rules, with a line saying how many rules it held; the store file and
