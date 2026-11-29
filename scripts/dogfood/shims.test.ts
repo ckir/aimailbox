@@ -322,3 +322,15 @@ describe("the no-follow host writers (fix round 1, IMPORTANT 1 (c))", () => {
 		expect<string[]>(readdirSync(scratch)).toEqual(["claude.json"]);
 	});
 });
+
+describe("writeFileNoFollow cleanup (fix round 2, Minor)", () => {
+	test("when the rename fails, the temporary .partial file is removed and the error is raised", () => {
+		const base = mkdtempSync(join(root, "partial-"));
+		const target = join(base, "busy");
+		mkdirSync(target);
+		writeFileSync(join(target, "inside"), "x");
+		expect(() => writeFileNoFollow(target, "content", 0o600)).toThrow();
+		expect<string[]>(readdirSync(base)).toEqual(["busy"]);
+		expect<string[]>(readdirSync(target)).toEqual(["inside"]);
+	});
+});

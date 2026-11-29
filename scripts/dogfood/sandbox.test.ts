@@ -11,6 +11,7 @@ import {
 	privateDirProblem,
 	SANDBOX_BINDS_COMMON,
 	type SandboxOptions,
+	sandboxCommand,
 	scratchPaths,
 } from "./sandbox.ts";
 
@@ -215,13 +216,58 @@ describe("bwrapArgs, both harnesses", () => {
 			expect<boolean>(args.some((a) => a.includes("/run/user"))).toBe(false);
 		});
 
-		test(`${harness}: the network is shared, everything else unshared`, () => {
-			const args = bwrapArgs(options(harness));
-			expect<boolean>(args.includes("--unshare-net")).toBe(false);
-			expect<boolean>(args.includes("--unshare-all")).toBe(true);
-			expect<boolean>(args.includes("--share-net")).toBe(true);
+		test(`${harness}: the network isolation is pasta's private namespace; bwrap's --share-net only shares that (facts F17)`, () => {
+			const command = sandboxCommand(options(harness), [
+				"/bin/sh",
+				"-c",
+				"echo",
+			]);
+			expect<string[]>(command.slice(0, 6)).toEqual([
+				"pasta",
+				"--config-net",
+				"--",
+				"bwrap",
+				"--die-with-parent",
+				"--clearenv",
+			]);
+			expect<boolean>(command.includes("--unshare-net")).toBe(false);
+			expect<number>(command.filter((a) => a === "--share-net").length).toBe(1);
 			expect<boolean>(
-				args.indexOf("--share-net") > args.indexOf("--unshare-all"),
+				command.indexOf("--share-net") > command.indexOf("bwrap"),
+			).toBe(true);
+			expect<boolean>(
+				command.indexOf("--share-net") > command.indexOf("--unshare-all"),
+			).toBe(true);
+			expect<number>(command.filter((a) => a === "pasta").length).toBe(1);
+		});
+
+		test(`${harness}: sandboxCommand is pasta, then exactly bwrapArgs, then -- and the command`, () => {
+			const input = options(harness);
+			const inner = ["claude", "-p", "--looks-like-a-flag"];
+			expect<string[]>(sandboxCommand(input, inner)).toEqual([
+				"pasta",
+				"--config-net",
+				"--",
+				"bwrap",
+				...bwrapArgs(input),
+				"--",
+				...inner,
+			]);
+		});
+
+		test(`${harness}: mountSources marks the --bind sources rw and every other source ro`, () => {
+			const input = options(harness);
+			const writable = ops(bwrapArgs(input))
+				.filter((op) => op.flag === "--bind")
+				.map((op) => op.values[0] ?? "");
+			const rw = mountSources(input)
+				.filter((s) => s.access === "rw")
+				.map((s) => s.path);
+			expect<string[]>([...rw].sort()).toEqual([...writable].sort());
+			expect<boolean>(
+				mountSources(input).every(
+					(s) => s.access === "rw" || s.access === "ro",
+				),
 			).toBe(true);
 		});
 

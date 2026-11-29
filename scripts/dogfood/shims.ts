@@ -13,6 +13,7 @@ import {
 	mkdirSync,
 	openSync,
 	renameSync,
+	unlinkSync,
 	writeSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -180,10 +181,20 @@ export function writeFileNoFollow(
 		mode,
 	);
 	try {
-		writeSync(fd, content);
-		fchmodSync(fd, mode);
-	} finally {
-		closeSync(fd);
+		try {
+			writeSync(fd, content);
+			fchmodSync(fd, mode);
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(temporary, path);
+	} catch (error) {
+		// Fix round 2, Minor: never leave the temporary file behind.
+		try {
+			unlinkSync(temporary);
+		} catch {
+			// already gone
+		}
+		throw error;
 	}
-	renameSync(temporary, path);
 }

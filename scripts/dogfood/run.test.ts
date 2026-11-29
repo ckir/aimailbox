@@ -6,6 +6,7 @@ import {
 	expect,
 	test,
 } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
 	lstatSync,
 	mkdirSync,
@@ -23,11 +24,13 @@ import { dirname, join } from "node:path";
 import { cases } from "./prompts.ts";
 import {
 	ENV_ALLOWLIST,
+	interactiveInGroup,
 	LOGIN_PROMPT,
 	type MainContext,
 	main,
 	type Plan,
 	type PlanContext,
+	type ProcessSeam,
 	parseRunArguments,
 	planRuns,
 	printPlan,
@@ -35,8 +38,10 @@ import {
 	type RunDeps,
 	type RunOptions,
 	realFileDeps,
+	realProcesses,
 	realScratch,
 	runAll,
+	spawnInGroup,
 } from "./run.ts";
 import { KEYRING_PASSWORD, type PathInfo } from "./sandbox.ts";
 import { SHIM_NAMES } from "./shims.ts";
@@ -48,6 +53,15 @@ const CONTEXT: PlanContext = {
 	home: "/home/tester",
 	checkout: "/home/tester/src/aimailbox",
 };
+/** Every sandbox command line starts with this (facts F17, F13). */
+const SANDBOX_HEAD = [
+	"pasta",
+	"--config-net",
+	"--",
+	"bwrap",
+	"--die-with-parent",
+	"--clearenv",
+];
 /** What the harnesses print for --version (facts F14). */
 const CLAUDE_VERSION = "2.1.332 (Claude Code)";
 const AGY_VERSION = "1.5.19";
@@ -159,6 +173,10 @@ type Host = {
 	linkPrefixes: string[];
 	/** Content written per path, for the "nothing outside changes" checks. */
 	written: Map<string, string>;
+	/** Directory listings, for the keyring content check. */
+	listings: Map<string, string[]>;
+	/** Host tools findTool reports missing. */
+	missing: string[];
 	root: string;
 };
 
@@ -168,6 +186,8 @@ function host(root: string = ROOT): Host {
 		resolved: new Map(),
 		linkPrefixes: [],
 		written: new Map(),
+		listings: new Map(),
+		missing: [],
 		root,
 	};
 }
@@ -302,6 +322,10 @@ function world(
 			},
 			lstat: (path) => hostLstat(h, path),
 			realpath: (path) => hostRealpath(h, path),
+			readDir: (path) =>
+				hostLstat(h, path)?.kind === "dir"
+					? (h.listings.get(path) ?? [])
+					: undefined,
 			uid: () => 1001,
 		},
 	};
@@ -313,6 +337,8 @@ function world(
 			interactive.push({ command: [...command], ...options, timeoutMs: 0 });
 			return 0;
 		},
+		findTool: (name) =>
+			h.missing.includes(name) ? undefined : `/usr/bin/${name}`,
 	};
 	return { deps, options, calls, files, scratch, interactive, context };
 }
@@ -653,11 +679,8 @@ describe("main with --yes", () => {
 		const all = [...w.calls, ...login.interactive];
 		expect<number>(all.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1 + 2 + 1);
 		for (const call of all) {
-			expect<unknown>(call.command.slice(0, 3)).toEqual([
-				"bwrap",
-				"--die-with-parent",
-				"--clearenv",
-			]);
+			expect<unknown>(call.command.slice(0, 6)).toEqual(SANDBOX_HEAD);
+			expect<boolean>(call.command.includes("--unshare-net")).toBe(false);
 		}
 	});
 
@@ -757,7 +780,7 @@ describe("main with --yes", () => {
 		expect<number>(w.calls.length).toBe(0);
 		expect<number>(w.interactive.length).toBe(1);
 		const command = w.interactive[0]?.command ?? [];
-		expect<string | undefined>(command[0]).toBe("bwrap");
+		expect<unknown>(command.slice(0, 6)).toEqual(SANDBOX_HEAD);
 		expect<boolean>(command.includes("dbus-run-session")).toBe(true);
 		expect<boolean>(command.includes(LOGIN_PROMPT)).toBe(true);
 		expect<boolean>(command.includes("--dangerously-skip-permissions")).toBe(
@@ -778,9 +801,7 @@ describe("runAll, the commands", () => {
 		const p = plan("--harness", "claude");
 		await runAll(p, w.deps, w.options);
 		const first = firstTurns(w.calls)[0]?.command ?? [];
-		expect<string | undefined>(first[0]).toBe("bwrap");
-		expect<string | undefined>(first[1]).toBe("--die-with-parent");
-		expect<string | undefined>(first[2]).toBe("--clearenv");
+		expect<unknown>(first.slice(0, 6)).toEqual(SANDBOX_HEAD);
 		const at = first.indexOf("claude");
 		expect<unknown>(first.slice(at, at + 9)).toEqual([
 			"claude",
@@ -819,11 +840,7 @@ describe("runAll, the commands", () => {
 		expect<number>(w.calls.indexOf(versions[0] as Call)).toBe(0);
 		expect<number>(w.calls.indexOf(versions[1] as Call)).toBe(1);
 		const claude = versions.find((c) => !isAgy(c.command))?.command ?? [];
-		expect<unknown>(claude.slice(0, 3)).toEqual([
-			"bwrap",
-			"--die-with-parent",
-			"--clearenv",
-		]);
+		expect<unknown>(claude.slice(0, 6)).toEqual(SANDBOX_HEAD);
 		expect<unknown>(claude.slice(-2)).toEqual(["claude", "--version"]);
 		expect<boolean>(claude.includes(`${CONTEXT.home}/.claude`)).toBe(true);
 		const agy = versions.find((c) => isAgy(c.command))?.command ?? [];
@@ -1805,5 +1822,342 @@ describe("the real file seams, in temporary directories only (fix round 1, IMPOR
 			lstatSync(join(root, "bin", SHIM_NAMES.truncating)).isFile(),
 		).toBe(true);
 		expect<number>(readdirSync(join(root, "work")).length).toBe(71);
+	});
+});
+
+describe("the host tools and the network isolation (fix round 2, facts F17)", () => {
+	test("the plan names the isolation: a private network namespace through pasta, outbound only", () => {
+		const text = printPlan(plan());
+		expect<string>(text).toContain(
+			"network: a private network namespace through pasta --config-net (outbound only, no host abstract sockets such as the X server)",
+		);
+		expect<string>(text).not.toContain("refused");
+	});
+
+	for (const tool of ["pasta", "bwrap"]) {
+		for (const extra of [[], ["--yes"], ["--login", "agy", "--yes"]]) {
+			test(`without ${tool} on the host, ${["main", ...extra].join(" ")} prints which is missing, exits 1 and starts nothing`, async () => {
+				const h = host();
+				h.missing.push(tool);
+				const w = world(ok, new Map(), h);
+				const out = await main(["--scratch-root", ROOT, ...extra], w.context);
+				expect<number>(out.exit).toBe(1);
+				expect<string>(out.stdout).toContain(
+					`refused: not found on the host: ${tool}`,
+				);
+				expect<number>(w.calls.length).toBe(0);
+				expect<number>(w.interactive.length).toBe(0);
+				expect<number>(w.scratch.length).toBe(0);
+			});
+		}
+	}
+
+	test("runAll itself refuses a plan whose tools are missing", async () => {
+		const w = world();
+		const p = planRuns(args(), { ...CONTEXT, missingTools: ["pasta"] });
+		const report = await runAll(p, w.deps, w.options);
+		expect<string>(report.stop).toBe("refused");
+		expect<number>(w.calls.length).toBe(0);
+		expect<number>(w.scratch.length).toBe(0);
+	});
+});
+
+describe("the results and failures files before the first paid session (fix round 2, Minor)", () => {
+	test("a results parent inside the scratch root is created no-follow before anything starts", async () => {
+		const w = world();
+		await runAll(
+			plan("--harness", "claude", "--results", `${ROOT}/runs/one/r.jsonl`),
+			w.deps,
+			w.options,
+		);
+		const ensured = w.scratch.filter((s) => s.startsWith("ensure "));
+		expect<boolean>(ensured.includes(`ensure ${ROOT}/runs 700`)).toBe(true);
+		expect<boolean>(ensured.includes(`ensure ${ROOT}/runs/one 700`)).toBe(true);
+		const firstSpawnScratch = w.scratch.indexOf(`ensure ${ROOT}/runs/one 700`);
+		expect<boolean>(
+			firstSpawnScratch < w.scratch.findIndex((s) => s.startsWith("fresh ")),
+		).toBe(true);
+	});
+
+	test("a results parent outside the scratch root that does not exist is refused before anything starts", async () => {
+		const h = host();
+		h.resolved.set("/srv/missing", undefined);
+		const w = world(ok, new Map(), h);
+		const report = await runAll(
+			plan("--results", "/srv/missing/r.jsonl"),
+			w.deps,
+			w.options,
+		);
+		expect<string>(report.stop).toBe("refused");
+		expect<number>(w.calls.length).toBe(0);
+	});
+
+	test("a results parent that resolves elsewhere is refused", async () => {
+		const h = host();
+		h.resolved.set("/srv/linked", "/srv/real");
+		const w = world(ok, new Map(), h);
+		const report = await runAll(
+			plan("--results", "/srv/linked/r.jsonl"),
+			w.deps,
+			w.options,
+		);
+		expect<string>(report.stop).toBe("refused");
+		expect<number>(w.calls.length).toBe(0);
+	});
+
+	test("a results or failures file that is a link is refused before anything starts", async () => {
+		for (const file of [RESULTS, FAILURES]) {
+			const h = host();
+			h.entries.set(ROOT, { kind: "dir", uid: 1001, mode: DIR_MODE });
+			h.entries.set(file, LINK);
+			const w = world(ok, new Map(), h);
+			const report = await runAll(plan(), w.deps, w.options);
+			expect<string>(report.stop).toBe("refused");
+			expect<number>(w.calls.length).toBe(0);
+		}
+	});
+
+	test("a results file inside any mount source is refused (the list comes from mountSources)", async () => {
+		for (const results of [
+			`${CONTEXT.home}/.bun/r.jsonl`,
+			`${CONTEXT.checkout}/src/r.jsonl`,
+			`${CONTEXT.home}/.local/bin/r.jsonl`,
+			"/usr/r.jsonl",
+		]) {
+			const w = world();
+			const report = await runAll(
+				plan("--results", results),
+				w.deps,
+				w.options,
+			);
+			expect<string>(report.stop).toBe("refused");
+			expect<number>(w.calls.length).toBe(0);
+		}
+	});
+});
+
+describe("the keyring directory's contents (fix round 2, Minor)", () => {
+	const KEYS = "/home/tester/keys";
+	for (const [label, listing, refused] of [
+		["empty", [], false],
+		[
+			"only login.keyring and user.keystore",
+			["login.keyring", "user.keystore"],
+			false,
+		],
+		["only login.keyring", ["login.keyring"], false],
+		["another file (for example ~/.ssh)", ["id_ed25519", "known_hosts"], true],
+		[
+			"the keyring files plus another",
+			["login.keyring", "user.keystore", "config"],
+			true,
+		],
+	] as const) {
+		test(`an existing keyring directory that holds ${label} is ${refused ? "refused" : "accepted"}`, async () => {
+			const h = host();
+			h.listings.set(KEYS, [...listing]);
+			const w = world(ok, new Map(), h);
+			const report = await runAll(
+				plan("--harness", "agy", "--keyring-dir", KEYS),
+				w.deps,
+				w.options,
+			);
+			expect<string>(report.stop).toBe(refused ? "refused" : "none");
+			if (refused) {
+				expect<number>(w.calls.length).toBe(0);
+				expect<string>(report.lines.join("\n")).not.toContain("id_ed25519");
+			}
+		});
+	}
+});
+
+type FakeChild = {
+	pid: number;
+	finish(code: number | null, stdout?: string): void;
+};
+
+function fakeProcesses(): {
+	seam: ProcessSeam;
+	killed: number[];
+	timers: { ms: number; fire(): void; cancelled: boolean }[];
+	children: FakeChild[];
+	started: { command: string[]; interactive: boolean }[];
+} {
+	const killed: number[] = [];
+	const timers: { ms: number; fire(): void; cancelled: boolean }[] = [];
+	const children: FakeChild[] = [];
+	const started: { command: string[]; interactive: boolean }[] = [];
+	let next = 4000;
+	const seam: ProcessSeam = {
+		start(command, options) {
+			started.push({ command: [...command], interactive: options.interactive });
+			const pid = ++next;
+			let resolveOut: (out: string) => void = () => {};
+			let resolveExit: (code: number | null) => void = () => {};
+			const stdout = new Promise<string>((r) => {
+				resolveOut = r;
+			});
+			const exited = new Promise<number | null>((r) => {
+				resolveExit = r;
+			});
+			let done = false;
+			children.push({
+				pid,
+				finish(code, out = "") {
+					if (done) return;
+					done = true;
+					resolveOut(out);
+					resolveExit(code);
+				},
+			});
+			return { pid, stdout, exited };
+		},
+		killGroup(pid) {
+			killed.push(pid);
+			const child = children.find((c) => c.pid === pid);
+			child?.finish(null);
+		},
+		setTimer(ms, fire) {
+			const timer = { ms, fire, cancelled: false };
+			timers.push(timer);
+			return () => {
+				timer.cancelled = true;
+			};
+		},
+	};
+	return { seam, killed, timers, children, started };
+}
+
+describe("spawnInGroup, one process group per sandbox (fix round 2, facts F17)", () => {
+	test("a timeout kills the whole group (the leader's pid as -pgid), and the result says timed out", async () => {
+		const f = fakeProcesses();
+		const pending = spawnInGroup(f.seam, ["pasta", "--config-net", "--", "x"], {
+			cwd: "/w",
+			env: { PATH: "/usr/bin:/bin" },
+			timeoutMs: 1234,
+		});
+		expect<number>(f.timers.length).toBe(1);
+		expect<number | undefined>(f.timers[0]?.ms).toBe(1234);
+		f.timers[0]?.fire();
+		const result = await pending;
+		expect<unknown>(result).toEqual({ exit: null, stdout: "", timedOut: true });
+		expect<number>(
+			f.killed.filter((pid) => pid === f.children[0]?.pid).length >= 1 ? 1 : 0,
+		).toBe(1);
+		expect<boolean | undefined>(f.started[0]?.interactive).toBe(false);
+	});
+
+	test("a normal exit cancels the timer and still sweeps the group once", async () => {
+		const f = fakeProcesses();
+		const pending = spawnInGroup(f.seam, ["x"], {
+			cwd: "/w",
+			env: {},
+			timeoutMs: 1000,
+		});
+		f.children[0]?.finish(0, "out");
+		const result = await pending;
+		expect<unknown>(result).toEqual({
+			exit: 0,
+			stdout: "out",
+			timedOut: false,
+		});
+		expect<boolean | undefined>(f.timers[0]?.cancelled).toBe(true);
+		expect<number[]>(f.killed).toEqual([f.children[0]?.pid ?? -1]);
+	});
+
+	test("the interactive login runs in its own group too and is swept when it ends", async () => {
+		const f = fakeProcesses();
+		const pending = interactiveInGroup(f.seam, ["pasta"], {
+			cwd: "/w",
+			env: {},
+		});
+		f.children[0]?.finish(0);
+		expect<number | null>(await pending).toBe(0);
+		expect<boolean | undefined>(f.started[0]?.interactive).toBe(true);
+		expect<number[]>(f.killed).toEqual([f.children[0]?.pid ?? -1]);
+	});
+});
+
+function groupMembers(pgid: number): string {
+	const out = spawnSync("ps", ["-o", "pid=", "-g", String(pgid)], {
+		encoding: "utf8",
+	});
+	return (out.stdout ?? "").trim();
+}
+
+describe("the real process seam, with a harmless sleep only (no pasta, no bwrap)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "dogfood-group-"));
+	afterAll(() => {
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	test("a timed-out child and its background child are gone after the group kill", async () => {
+		const processes = realProcesses();
+		let leader = 0;
+		const seam: ProcessSeam = {
+			...processes,
+			start(command, options) {
+				const child = processes.start(command, options);
+				leader = child.pid;
+				return child;
+			},
+		};
+		const result = await spawnInGroup(
+			seam,
+			["/bin/sh", "-c", "sleep 307 & sleep 307"],
+			{
+				cwd: dir,
+				env: { PATH: "/usr/bin:/bin" },
+				timeoutMs: 300,
+			},
+		);
+		expect<boolean>(result.timedOut).toBe(true);
+		expect<number | null>(result.exit).toBe(null);
+		expect<boolean>(leader > 0).toBe(true);
+		await Bun.sleep(100);
+		expect<string>(groupMembers(leader)).toBe("");
+	});
+
+	test("the child leads its own process group and session", async () => {
+		const processes = realProcesses();
+		const child = processes.start(["/bin/sh", "-c", "sleep 307"], {
+			cwd: dir,
+			env: { PATH: "/usr/bin:/bin" },
+			interactive: false,
+		});
+		await Bun.sleep(100);
+		const info = spawnSync(
+			"ps",
+			["-o", "pgid=,sid=", "-p", String(child.pid)],
+			{ encoding: "utf8" },
+		);
+		expect<string[]>((info.stdout ?? "").trim().split(/\s+/)).toEqual([
+			String(child.pid),
+			String(child.pid),
+		]);
+		processes.killAll();
+		await child.exited;
+		await Bun.sleep(100);
+		expect<string>(groupMembers(child.pid)).toBe("");
+	});
+
+	test("killAll (the SIGINT and SIGTERM handler) kills every live group", async () => {
+		const processes = realProcesses();
+		const a = processes.start(["/bin/sh", "-c", "sleep 307 & sleep 307"], {
+			cwd: dir,
+			env: {},
+			interactive: false,
+		});
+		const b = processes.start(["/bin/sh", "-c", "sleep 307"], {
+			cwd: dir,
+			env: {},
+			interactive: false,
+		});
+		await Bun.sleep(150);
+		processes.killAll();
+		expect<unknown>([await a.exited, await b.exited]).toEqual([null, null]);
+		await Bun.sleep(100);
+		expect<string>(groupMembers(a.pid)).toBe("");
+		expect<string>(groupMembers(b.pid)).toBe("");
 	});
 });

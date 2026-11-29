@@ -12,10 +12,12 @@
 //   stop the whole run, never retried in it; a failed session goes to the failures file only.
 
 import {
+	accessSync,
 	closeSync,
 	constants,
 	lstatSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	writeSync,
@@ -25,14 +27,14 @@ import { dirname, join, relative, resolve } from "node:path";
 import { type Case, cases } from "./prompts.ts";
 import {
 	agyCommand,
-	bwrapArgs,
-	keyringLayoutProblem,
+	type MountSource,
 	mountProblem,
 	mountSources,
 	type PathInfo,
 	type PathProbe,
 	privateDirProblem,
 	type SandboxOptions,
+	sandboxCommand,
 	scratchPaths,
 	spellingProblem,
 	within,
@@ -257,6 +259,8 @@ export type PlannedSession = {
 export type PlanContext = {
 	home: string;
 	checkout: string;
+	/** Host tools the runner needs and did not find (fix round 2: pasta, bwrap). */
+	missingTools?: readonly string[];
 };
 
 export type Plan = {
@@ -275,6 +279,8 @@ export type Plan = {
 	agyPrintTimeoutSeconds: number;
 	loginTimeoutMs: number;
 	versionTimeoutMs: number;
+	/** Any entry refuses the run and the login step (fix round 2, facts F17). */
+	missingTools: readonly string[];
 };
 
 /** `<results>.failures.jsonl`: the results path with a trailing `.jsonl` replaced. */
@@ -341,6 +347,7 @@ export function planRuns(args: RunArguments, context: PlanContext): Plan {
 		agyPrintTimeoutSeconds: AGY_PRINT_TIMEOUT_SECONDS,
 		loginTimeoutMs: LOGIN_CHECK_TIMEOUT_MS,
 		versionTimeoutMs: VERSION_TIMEOUT_MS,
+		missingTools: context.missingTools ?? [],
 	};
 }
 
@@ -405,7 +412,10 @@ export function printPlan(plan: Plan): string {
 		`bounds: wall-clock timeout ${plan.timeoutMs / 1000} s per harness call, on expiry the outer bwrap is killed; standard input closed`,
 	);
 	out.push(
-		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (no links, resolving to itself, never touching /run/user, /run/dbus or /var/run); --unshare-all --share-net; never the home itself`,
+		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun, the shims and only src and tsconfig.json of the checkout ${plan.checkout} (facts F16); writable only each start's own new work directory and the harness state directories (never the scratch root, the results or failures file); every mount source is checked on the host before every start (never touching /run/user, /run/dbus or /var/run; all but the root-owned system binds such as /etc/resolv.conf, which is a link here, must also be no link and resolve to themselves); --unshare-all --share-net inside pasta; never the home itself`,
+	);
+	out.push(
+		"network: a private network namespace through pasta --config-net (outbound only, no host abstract sockets such as the X server), facts F17; each sandbox runs in its own process group, killed as a group on a timeout or a signal",
 	);
 	for (const harness of plan.harnesses) {
 		if (harness === "claude") {
@@ -424,6 +434,11 @@ export function printPlan(plan: Plan): string {
 				`agy login check: one call before the agy sessions; if agy asks for a login the run stops. Log in once in a terminal with: ${loginCommandText(plan)}`,
 			);
 		}
+	}
+	if (plan.missingTools.length > 0) {
+		out.push(
+			`refused: not found on the host: ${plan.missingTools.join(", ")} (install it; nothing is started without it)`,
+		);
 	}
 	out.push(`scratch root: ${plan.scratchRoot}`);
 	out.push(`results file: ${plan.results}`);
@@ -474,6 +489,8 @@ export type ScratchSeam = PathProbe & {
 	writeShims(dir: string): void;
 	/** The current user id, for the scratch root and keyring ownership check. */
 	uid(): number;
+	/** The names in a real directory, or undefined when it cannot be listed. */
+	readDir(path: string): string[] | undefined;
 };
 
 export type RunOptions = {
@@ -496,8 +513,9 @@ export type RunReport = {
 
 /**
  * The environment inside the sandbox (bwrap --setenv): only ENV_ALLOWLIST names, fixed values.
- * The shims' directory is last: the scratch root is writable from inside, so a file a session
- * leaves there must never shadow a harness or `sh` for the next session.
+ * The shims' directory is last, so a shim can never shadow a harness or `sh`. (The shims are bound
+ * read-only and the scratch root is not bound at all since fix round 1; the order is defence in
+ * depth.)
  */
 export function sessionEnv(
 	home: string,
@@ -582,12 +600,14 @@ function versionCommand(
 	harness: Harness,
 	workDir: string,
 ): string[] {
-	return [
-		...sandboxFor(plan, harness, workDir),
-		...(harness === "claude"
+	return sandboxFor(
+		plan,
+		harness,
+		workDir,
+		harness === "claude"
 			? ["claude", ...CLAUDE_VERSION_ARGS]
-			: agyCommand([...AGY_VERSION_ARGS])),
-	];
+			: agyCommand([...AGY_VERSION_ARGS]),
+	);
 }
 
 /** A plain id or version token: the scorer's safe() pattern (score.ts:507). */
@@ -693,16 +713,24 @@ function sandboxOptions(
 	};
 }
 
-function sandboxFor(plan: Plan, harness: Harness, workDir: string): string[] {
-	return ["bwrap", ...bwrapArgs(sandboxOptions(plan, harness, workDir))];
+/** Every sandbox command line of the runner is built here, through sandboxCommand (facts F17). */
+function sandboxFor(
+	plan: Plan,
+	harness: Harness,
+	workDir: string,
+	command: readonly string[],
+): string[] {
+	return sandboxCommand(sandboxOptions(plan, harness, workDir), command);
 }
 
 /** The login check's (and the login step's) command line. */
 function loginCommand(plan: Plan, workDir: string): string[] {
-	return [
-		...sandboxFor(plan, "agy", workDir),
-		...agyCommand(fill(AGY_PRINT_ARGS, { "<prompt>": LOGIN_PROMPT })),
-	];
+	return sandboxFor(
+		plan,
+		"agy",
+		workDir,
+		agyCommand(fill(AGY_PRINT_ARGS, { "<prompt>": LOGIN_PROMPT })),
+	);
 }
 
 function message(error: unknown): string {
@@ -710,10 +738,35 @@ function message(error: unknown): string {
 }
 
 /**
+ * Every host path a sandbox of this layout can reach, taken from mountSources (fix round 2) for
+ * both harnesses, plus the whole work area (each start binds one new directory in it) and the
+ * scorer's --claude-dir (it holds the bound projects directory). mountSources throws on a bad
+ * scratch root, checkout or (for agy) keyring directory.
+ */
+function reachablePaths(plan: Plan, harnesses: ReadonlySet<Harness>): string[] {
+	const paths = scratchPaths(plan.scratchRoot);
+	const probeWork = join(paths.work, "layout-check");
+	const keyringDir = harnesses.has("agy")
+		? plan.keyringDir
+		: join(plan.scratchRoot, "agy-keyring");
+	const out = [paths.work, paths.claudeDir];
+	for (const harness of ["claude", "agy"] as const) {
+		const sources: MountSource[] = mountSources({
+			...sandboxOptions(plan, harness, probeWork),
+			keyringDir,
+		});
+		for (const source of sources) {
+			out.push(source.path === probeWork ? paths.work : source.path);
+		}
+	}
+	return out;
+}
+
+/**
  * The layout checks by spelling (fix round 1, IMPORTANT 1 and 2): the scratch root may not touch
  * the runtime paths, be `/`, `/tmp`, the home or above it, or lie in the checkout; the results and
- * failures files may not lie in anything a sandbox can write; the keyring directory may not
- * touch the runtime paths or re-expose the scratch state.
+ * failures files may not lie in anything a sandbox can reach; the keyring directory may not
+ * touch the runtime paths or re-expose the scratch state (both checked by mountSources).
  */
 export function layoutProblem(
 	plan: Plan,
@@ -725,31 +778,85 @@ export function layoutProblem(
 	if (within(root, plan.checkout) || within(plan.checkout, root)) {
 		return "scratch root: it may not lie in the checkout or contain it";
 	}
-	const paths = scratchPaths(root);
-	const writable = [
-		paths.work,
-		paths.bin,
-		paths.claudeDir,
-		paths.agyBrain,
-		paths.agyConversations,
-		paths.claudeJson,
-		plan.keyringDir,
-	];
+	let reachable: string[];
+	try {
+		reachable = reachablePaths(plan, harnesses);
+	} catch (error) {
+		return message(error);
+	}
 	for (const [label, file] of [
 		["results file", plan.results],
 		["failures file", plan.failures],
 	] as const) {
-		for (const taken of writable) {
+		for (const taken of reachable) {
 			if (within(file, taken)) {
-				return `${label}: it may not lie in ${taken}, which a sandbox can write or read`;
+				return `${label}: it may not lie in ${taken}, which a sandbox can reach`;
 			}
 		}
 	}
-	if (harnesses.has("agy")) {
-		const keyring = spellingProblem(plan.keyringDir, plan.home);
-		if (keyring !== undefined) return `keyring directory: ${keyring}`;
-		const layout = keyringLayoutProblem(plan.keyringDir, root);
-		if (layout !== undefined) return layout;
+	return undefined;
+}
+
+/**
+ * The results and failures files (fix round 2, Minor): their parent directories must exist
+ * before the first paid session, so a missing parent can never crash the run after one. Inside
+ * the scratch root they are created no-follow; elsewhere the parent must already be a real
+ * directory resolving to itself. An existing file must be a regular file, not a link.
+ */
+function recordFilesProblem(
+	plan: Plan,
+	scratch: ScratchSeam,
+): string | undefined {
+	for (const [label, file] of [
+		["results file", plan.results],
+		["failures file", plan.failures],
+	] as const) {
+		const parent = dirname(file);
+		if (within(parent, plan.scratchRoot)) {
+			try {
+				let dir = plan.scratchRoot;
+				for (const part of relative(plan.scratchRoot, parent).split("/")) {
+					if (part === "") continue;
+					dir = join(dir, part);
+					scratch.ensureDir(dir, 0o700);
+				}
+			} catch (error) {
+				return `${label} ${file}: ${message(error)}`;
+			}
+		} else if (
+			scratch.realpath(parent) !== parent ||
+			scratch.lstat(parent)?.kind !== "dir"
+		) {
+			return `${label} ${file}: its parent ${parent} does not exist or resolves to another path`;
+		}
+		const info = scratch.lstat(file);
+		if (info !== undefined && info.kind !== "file") {
+			return `${label} ${file}: it is not a regular file${info.kind === "symlink" ? " (a symlink)" : ""}`;
+		}
+	}
+	return undefined;
+}
+
+/** What an agy login leaves in the keyring directory (facts F9 addendum). */
+export const KEYRING_FILES = ["login.keyring", "user.keystore"] as const;
+
+/**
+ * An existing keyring directory must be empty or hold only the keyring files (fix round 2,
+ * Minor): the owner could type `--keyring-dir ~/.ssh`. Only a count is printed, never a name.
+ */
+function keyringContentProblem(
+	plan: Plan,
+	scratch: ScratchSeam,
+): string | undefined {
+	const entries = scratch.readDir(plan.keyringDir);
+	if (entries === undefined) {
+		return `keyring directory ${plan.keyringDir}: it could not be listed`;
+	}
+	const others = entries.filter(
+		(name) => !(KEYRING_FILES as readonly string[]).includes(name),
+	);
+	if (others.length > 0) {
+		return `keyring directory ${plan.keyringDir}: it holds ${others.length} entries other than ${KEYRING_FILES.join(" and ")}; give an empty directory or the one an earlier login made`;
 	}
 	return undefined;
 }
@@ -793,6 +900,8 @@ function prepareScratch(
 	) {
 		return "scratch root: it lies in the checkout once resolved";
 	}
+	const records = recordFilesProblem(plan, scratch);
+	if (records !== undefined) return records;
 	const paths = scratchPaths(plan.scratchRoot);
 	try {
 		scratch.ensureDir(paths.work, 0o700);
@@ -820,6 +929,8 @@ function prepareScratch(
 			scratch,
 		);
 		if (keyring !== undefined) return keyring;
+		const content = keyringContentProblem(plan, scratch);
+		if (content !== undefined) return content;
 	}
 	return undefined;
 }
@@ -904,6 +1015,13 @@ export async function runAll(
 	};
 	if (pending.length === 0) {
 		report.lines.push(`nothing to run: all ${skipped} sessions are recorded`);
+		return report;
+	}
+	if (plan.missingTools.length > 0) {
+		report.stop = "refused";
+		report.lines.push(
+			`refused, nothing started: not found on the host: ${plan.missingTools.join(", ")}`,
+		);
 		return report;
 	}
 	const scratch = options.scratch;
@@ -1015,12 +1133,14 @@ export async function runAll(
 					failed = true;
 					break;
 				}
-				const command = [
-					...sandboxFor(plan, session.harness, start.workDir),
-					...(session.harness === "claude"
+				const command = sandboxFor(
+					plan,
+					session.harness,
+					start.workDir,
+					session.harness === "claude"
 						? claudeTurn(first, prompt, sessionId, plan.maxTurns)
-						: agyTurn(first, prompt, sessionId, plan.agyPrintTimeoutSeconds)),
-				];
+						: agyTurn(first, prompt, sessionId, plan.agyPrintTimeoutSeconds),
+				);
 				last = await deps.spawn(command, {
 					cwd: start.workDir,
 					env: { ...env },
@@ -1100,7 +1220,12 @@ export type MainContext = PlanContext & {
 		command: string[],
 		options: { cwd: string; env: Record<string, string> },
 	): Promise<number | null>;
+	/** The host path of a tool the runner needs (pasta, bwrap), or undefined (fix round 2). */
+	findTool(name: string): string | undefined;
 };
+
+/** The host tools every sandbox needs (facts F17: pasta; F9: bwrap). */
+export const REQUIRED_TOOLS = ["pasta", "bwrap"] as const;
 
 export async function main(
 	argv: string[],
@@ -1108,7 +1233,14 @@ export async function main(
 ): Promise<{ exit: number; stdout: string }> {
 	const args = parseRunArguments(argv);
 	if (args === undefined) return { exit: 2, stdout: USAGE };
-	const plan = planRuns(args, context);
+	const missingTools = REQUIRED_TOOLS.filter(
+		(tool) => context.findTool(tool) === undefined,
+	);
+	const plan = planRuns(args, { ...context, missingTools });
+	if (missingTools.length > 0) {
+		// Fix round 2: the runner refuses to start (the plan and the run, the login step too).
+		return { exit: 1, stdout: printPlan(plan) };
+	}
 
 	if (args.login === "agy") {
 		const intro = `agy login step (one paid session): the sandbox with this terminal attached; open the printed URL by hand and paste the code (agy waits 60 s). Keyring: ${plan.keyringDir}\n`;
@@ -1203,30 +1335,128 @@ export function realFileDeps(): Pick<RunDeps, "append" | "readLines"> {
 	};
 }
 
-function realDeps(): RunDeps {
+/**
+ * Starting and killing sandboxes (fix round 2, facts F17): SIGKILL of the outer pasta alone left
+ * the inner processes alive, SIGKILL of the whole process group left nothing. So each sandbox is
+ * started in its own session and process group (setsid), and is killed as a group.
+ */
+export type ProcessSeam = {
+	/** Starts `command` as the leader of a new session and process group (pgid = pid). */
+	start(
+		command: string[],
+		options: { cwd: string; env: Record<string, string>; interactive: boolean },
+	): { pid: number; stdout: Promise<string>; exited: Promise<number | null> };
+	/** SIGKILL to the whole group `-pid`; a group that is already gone is not an error. */
+	killGroup(pid: number): void;
+	setTimer(ms: number, fire: () => void): () => void;
+};
+
+/**
+ * One sandbox run in its own process group: on a timeout the whole group is killed, and when the
+ * leader ends the group is swept once more, so nothing it started outlives it.
+ */
+export async function spawnInGroup(
+	seam: ProcessSeam,
+	command: string[],
+	options: { cwd: string; env: Record<string, string>; timeoutMs: number },
+): Promise<SpawnResult> {
+	const child = seam.start(command, {
+		cwd: options.cwd,
+		env: options.env,
+		interactive: false,
+	});
+	let timedOut = false;
+	const cancel = seam.setTimer(options.timeoutMs, () => {
+		timedOut = true;
+		seam.killGroup(child.pid);
+	});
+	try {
+		const [stdout, exit] = await Promise.all([child.stdout, child.exited]);
+		return { exit: timedOut ? null : exit, stdout, timedOut };
+	} finally {
+		cancel();
+		seam.killGroup(child.pid);
+	}
+}
+
+/** The login step: its own process group too, the terminal attached; swept when it ends. */
+export async function interactiveInGroup(
+	seam: ProcessSeam,
+	command: string[],
+	options: { cwd: string; env: Record<string, string> },
+): Promise<number | null> {
+	const child = seam.start(command, { ...options, interactive: true });
+	try {
+		return await child.exited;
+	} finally {
+		seam.killGroup(child.pid);
+	}
+}
+
+function killGroupNow(pid: number): void {
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		// ESRCH: the group is already gone.
+	}
+}
+
+/**
+ * The real process seam: Bun.spawn with `detached: true`, which calls setsid() (bun-types, and
+ * MEASURED here: pid = pgid = sid, and a group SIGKILL removed the leader and its background
+ * children). `killAll` kills every group still alive, for the SIGINT and SIGTERM handlers.
+ */
+export function realProcesses(): ProcessSeam & { killAll(): void } {
+	const live = new Set<number>();
 	return {
-		async spawn(command, { cwd, env, timeoutMs }) {
+		start(command, { cwd, env, interactive }) {
 			const child = Bun.spawn(command, {
 				cwd,
 				env,
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "ignore",
+				detached: true,
+				stdin: interactive ? "inherit" : "ignore",
+				stdout: interactive ? "inherit" : "pipe",
+				stderr: interactive ? "inherit" : "ignore",
 			});
-			let timedOut = false;
-			const timer = setTimeout(() => {
-				timedOut = true;
-				child.kill("SIGKILL");
-			}, timeoutMs);
-			const stdout = await new Response(child.stdout).text();
-			const code = await child.exited;
-			clearTimeout(timer);
-			return {
-				exit: timedOut || child.signalCode !== null ? null : code,
-				stdout,
-				timedOut,
-			};
+			live.add(child.pid);
+			const stdout =
+				child.stdout instanceof ReadableStream
+					? new Response(child.stdout).text()
+					: Promise.resolve("");
+			const exited = child.exited.then((code) => {
+				live.delete(child.pid);
+				return child.signalCode !== null ? null : code;
+			});
+			return { pid: child.pid, stdout, exited };
 		},
+		killGroup: killGroupNow,
+		setTimer(ms, fire) {
+			const timer = setTimeout(fire, ms);
+			return () => clearTimeout(timer);
+		},
+		killAll() {
+			for (const pid of live) killGroupNow(pid);
+		},
+	};
+}
+
+/** The host tools, looked up only in the host-side PATH the spawns use (never process.env). */
+export function findHostTool(name: string): string | undefined {
+	for (const dir of hostEnv("/").PATH?.split(":") ?? []) {
+		const path = join(dir, name);
+		try {
+			accessSync(path, constants.X_OK);
+			return path;
+		} catch {
+			// not here
+		}
+	}
+	return undefined;
+}
+
+function realDeps(processes: ProcessSeam): RunDeps {
+	return {
+		spawn: (command, options) => spawnInGroup(processes, command, options),
 		now: () => Date.now(),
 		...realFileDeps(),
 	};
@@ -1262,25 +1492,36 @@ export function realScratch(): ScratchSeam {
 			}
 		},
 		uid: () => process.getuid?.() ?? -1,
+		readDir(path) {
+			try {
+				return readdirSync(path);
+			} catch {
+				return undefined;
+			}
+		},
 	};
 }
 
 if (import.meta.main) {
+	const processes = realProcesses();
+	// Fix round 2: a signal to the runner kills every sandbox group before it exits.
+	for (const [signal, code] of [
+		["SIGINT", 130],
+		["SIGTERM", 143],
+	] as const) {
+		process.on(signal, () => {
+			processes.killAll();
+			process.exit(code);
+		});
+	}
 	const result = await main(process.argv.slice(2), {
 		home: homedir(),
 		checkout: resolve(import.meta.dir, "..", ".."),
-		deps: realDeps(),
+		deps: realDeps(processes),
 		options: { uuid: () => crypto.randomUUID(), scratch: realScratch() },
-		async interactive(command, { cwd, env }) {
-			const child = Bun.spawn(command, {
-				cwd,
-				env,
-				stdin: "inherit",
-				stdout: "inherit",
-				stderr: "inherit",
-			});
-			return await child.exited;
-		},
+		interactive: (command, options) =>
+			interactiveInGroup(processes, command, options),
+		findTool: findHostTool,
 	});
 	process.stdout.write(result.stdout);
 	process.exit(result.exit);

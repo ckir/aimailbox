@@ -150,7 +150,12 @@ function checkedMount(label: string, path: string, home: string): string {
  * `/etc/resolv.conf` is a link on this machine (measured), and gets the resolved-path guard only.
  */
 export type SourceCheck = "dir" | "file" | "system";
-export type MountSource = { path: string; check: SourceCheck };
+/** `rw`: a `--bind` source a sandbox can write; `ro`: read-only or an overlay source. */
+export type MountSource = {
+	path: string;
+	check: SourceCheck;
+	access: "rw" | "ro";
+};
 
 type Op = { args: string[]; source?: MountSource };
 
@@ -160,12 +165,18 @@ function bind(
 	dest: string,
 	check: SourceCheck,
 ): Op {
-	return { args: [flag, src, dest], source: { path: src, check } };
+	return {
+		args: [flag, src, dest],
+		source: { path: src, check, access: flag === "--bind" ? "rw" : "ro" },
+	};
 }
 
 function overlay(dir: string): Op[] {
 	return [
-		{ args: ["--overlay-src", dir], source: { path: dir, check: "dir" } },
+		{
+			args: ["--overlay-src", dir],
+			source: { path: dir, check: "dir", access: "ro" },
+		},
 		{ args: ["--tmp-overlay", dir] },
 	];
 }
@@ -284,6 +295,25 @@ export function keyringLayoutProblem(
 /** The bubblewrap arguments for one harness (facts F9, its addendum, F13, F15, F16). */
 export function bwrapArgs(options: SandboxOptions): string[] {
 	return sandboxOps(options).flatMap((op) => op.args);
+}
+
+/**
+ * Facts F17: `--share-net` shares the HOST network namespace, where the owner's abstract unix
+ * sockets live (the X server answered a connection from a sandbox). Every sandbox runs inside
+ * pasta's private network namespace with outbound access only; bwrap's `--share-net` then shares
+ * that private namespace. `--` ends pasta's options.
+ */
+export const PASTA_ARGS = ["pasta", "--config-net", "--"] as const;
+
+/**
+ * The one builder of a full sandbox command line (facts F17, F13): pasta, then bwrap with
+ * `--die-with-parent` as its first option, then `--` and the command.
+ */
+export function sandboxCommand(
+	options: SandboxOptions,
+	command: readonly string[],
+): string[] {
+	return [...PASTA_ARGS, "bwrap", ...bwrapArgs(options), "--", ...command];
 }
 
 /** Every host path `bwrapArgs` mounts, with how the host must check it before the start. */
