@@ -26,7 +26,7 @@ type State =
 
 /** The last line of a setup or uninstall that a seam throw stopped at `label`; no error text. */
 export function stoppedLine(label: string): string {
-	return `stopped at ${label}: the client failed; the items above were done, nothing else was changed; run it again after fixing the cause`;
+	return `stopped at ${label}: the client failed; the items above were done; run it again after fixing the cause`;
 }
 
 function dirname(path: string): string {

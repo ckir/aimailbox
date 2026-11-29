@@ -1019,7 +1019,7 @@ describe("a seam that fails halfway", () => {
 		});
 		expect<unknown>(lines(result.text)).toEqual([
 			`rule (claude) ${p.claudeRule}: removed`,
-			"stopped at rule (agy): the client failed; the items above were done, nothing else was changed; run it again after fixing the cause",
+			"stopped at rule (agy): the client failed; the items above were done; run it again after fixing the cause",
 		]);
 		expect<unknown>(result.exit).toBe(3);
 		expect<unknown>(result.text.includes("permission denied")).toBe(false);

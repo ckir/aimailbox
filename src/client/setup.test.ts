@@ -874,7 +874,7 @@ describe("the terminal and the home", () => {
 });
 
 const stoppedAt = (label: string): string =>
-	`stopped at ${label}: the client failed; the items above were done, nothing else was changed; run it again after fixing the cause`;
+	`stopped at ${label}: the client failed; the items above were done; run it again after fixing the cause`;
 
 /** Every entry below `dir`, without following links, as sorted relative paths. */
 function tree(dir: string): string[] {
