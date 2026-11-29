@@ -43,7 +43,6 @@ const ARITY: Readonly<Record<string, number>> = {
 	"--dev": 1,
 	"--unshare-all": 0,
 	"--share-net": 0,
-	"--die-with-parent": 0,
 };
 
 /** Splits a bwrap argument list into flags with their values; an unknown flag throws. */
@@ -233,12 +232,6 @@ describe("bwrapArgs, both harnesses", () => {
 					),
 				).toBe(true);
 			}
-		});
-
-		test(`${harness}: the sandbox dies with its parent, so a timeout kill stops it`, () => {
-			expect<boolean>(
-				bwrapArgs(options(harness)).includes("--die-with-parent"),
-			).toBe(true);
 		});
 
 		test(`${harness}: pure, the same list on every call, the options unchanged`, () => {

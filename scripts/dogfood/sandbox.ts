@@ -171,9 +171,6 @@ export function bwrapArgs(options: SandboxOptions): string[] {
 		"/proc",
 		"--dev",
 		"/dev",
-		// Not in the facts file: bwrap 0.11.1's manual. Without it, killing bwrap on a timeout
-		// leaves the sandboxed harness running (and spending) in its own PID namespace.
-		"--die-with-parent",
 		"--unshare-all",
 		"--share-net",
 	);

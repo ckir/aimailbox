@@ -471,6 +471,38 @@ describe("main with --yes", () => {
 		}
 	});
 
+	test("the host-side PATH has no entry under the scratch root, which the sandbox can write", async () => {
+		const w = world();
+		await main(["--scratch-root", ROOT, "--yes"], w.context);
+		const login = world();
+		await main(
+			["--scratch-root", ROOT, "--login", "agy", "--yes"],
+			login.context,
+		);
+		for (const call of [...w.calls, ...login.interactive]) {
+			for (const entry of (call.env.PATH ?? "").split(":")) {
+				expect<boolean>(entry === ROOT || entry.startsWith(`${ROOT}/`)).toBe(
+					false,
+				);
+			}
+		}
+	});
+
+	test("inside the sandbox the shims' directory is the last PATH entry, so it cannot shadow a harness or sh", async () => {
+		const w = world();
+		await main(["--scratch-root", ROOT, "--yes"], w.context);
+		for (const call of w.calls) {
+			const at = call.command.findIndex(
+				(part, i) => part === "PATH" && call.command[i - 1] === "--setenv",
+			);
+			const entries = (call.command[at + 1] ?? "").split(":");
+			expect<string | undefined>(entries.at(-1)).toBe(`${ROOT}/bin`);
+			for (const entry of entries.slice(0, -1)) {
+				expect<boolean>(entry.startsWith(`${ROOT}/`)).toBe(false);
+			}
+		}
+	});
+
 	test("the records hold exactly the pinned keys, the version and the session id", async () => {
 		const w = world();
 		await main(["--scratch-root", ROOT, "--yes"], w.context);

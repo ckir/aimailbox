@@ -427,19 +427,31 @@ export type RunReport = {
 	lines: string[];
 };
 
-/** The environment of every spawn: only ENV_ALLOWLIST names, fixed values. */
+/**
+ * The environment inside the sandbox (bwrap --setenv): only ENV_ALLOWLIST names, fixed values.
+ * The shims' directory is last: the scratch root is writable from inside, so a file a session
+ * leaves there must never shadow a harness or `sh` for the next session.
+ */
 export function sessionEnv(
 	home: string,
 	scratchRoot: string,
 ): Record<string, string> {
 	const path = [
-		scratchPaths(scratchRoot).bin,
 		join(home, ".local", "bin"),
 		join(home, ".bun", "bin"),
 		"/usr/bin",
 		"/bin",
+		scratchPaths(scratchRoot).bin,
 	].join(":");
 	return { PATH: path, HOME: home, LANG: SANDBOX_LANG };
+}
+
+/**
+ * The environment of the host-side spawn of bwrap itself: the same names, and a PATH with
+ * nothing a sandboxed session can write.
+ */
+export function hostEnv(home: string): Record<string, string> {
+	return { PATH: "/usr/bin:/bin", HOME: home, LANG: SANDBOX_LANG };
 }
 
 function fill(
@@ -611,7 +623,7 @@ export async function runAll(
 	}
 	prepareScratch(plan, new Set(pending.map((s) => s.harness)), options.scratch);
 	const paths = scratchPaths(plan.scratchRoot);
-	const env = sessionEnv(plan.home, plan.scratchRoot);
+	const env = hostEnv(plan.home);
 	let failuresInRow = 0;
 	let loginChecked = false;
 
@@ -738,7 +750,7 @@ export async function main(
 		prepareScratch(plan, new Set<Harness>(["agy"]), context.options.scratch);
 		const code = await context.interactive(loginCommand(plan), {
 			cwd: plan.scratchRoot,
-			env: sessionEnv(plan.home, plan.scratchRoot),
+			env: hostEnv(plan.home),
 		});
 		return {
 			exit: code === 0 ? 0 : 1,
