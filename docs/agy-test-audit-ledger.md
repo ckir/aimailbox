@@ -7,12 +7,13 @@ not a proof.
 
 Conventions: the newest row goes at the bottom, and a `|` inside a cell is written `\|`.
 
-| Date       | Range                                                                         | Rounds | Verdict                 | Evidence                                                                                                                                    |
-| ---------- | ----------------------------------------------------------------------------- | ------ | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| 2026-11-23 | 1832d1e..ea937b3 (toolchain scaffold and its tests)                           | 2      | GAPS FOUND, all closed  | Fold commits 8becf24, ab9abf0, ea937b3. Briefs: .clavity/seams/toolchain-scaffold-test-audit.md and -test-audit-r2.md.                      |
-| 2026-11-23 | ea937b3..2864a53 (CODEOWNERS, SHA pins, commit-msg hook, pinned lefthook)     | 1      | GAPS FOUND, all closed  | Fold commits 4ef8467, bd49af6, 2864a53. Brief: .clavity/seams/toolchain-scaffold-test-audit-r3.md.                                          |
-| 2026-11-24 | 22c1d0a..65516d8 (mailbox core, plan 1: unit and property tests)              | 2      | GAPS FOUND, all closed  | Fold commit 65516d8. Briefs: .clavity/seams/agent-mailbox-core-test-audit.md and -test-audit-r2.md.                                         |
-| 2026-11-25 | 77f7fb7..26fb04f (mailbox core logic, plan 2a: eight modules and their tests) | 1      | GAPS FOUND, all refuted | The peer's three gaps each failed a logic mutant; no gap verified, no test added. Brief: .clavity/seams/agent-mailbox-plan2a-test-audit.md. |
+| Date       | Range                                                                         | Rounds | Verdict                 | Evidence                                                                                                                                                                       |
+| ---------- | ----------------------------------------------------------------------------- | ------ | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 2026-11-23 | 1832d1e..ea937b3 (toolchain scaffold and its tests)                           | 2      | GAPS FOUND, all closed  | Fold commits 8becf24, ab9abf0, ea937b3. Briefs: .clavity/seams/toolchain-scaffold-test-audit.md and -test-audit-r2.md.                                                         |
+| 2026-11-23 | ea937b3..2864a53 (CODEOWNERS, SHA pins, commit-msg hook, pinned lefthook)     | 1      | GAPS FOUND, all closed  | Fold commits 4ef8467, bd49af6, 2864a53. Brief: .clavity/seams/toolchain-scaffold-test-audit-r3.md.                                                                             |
+| 2026-11-24 | 22c1d0a..65516d8 (mailbox core, plan 1: unit and property tests)              | 2      | GAPS FOUND, all closed  | Fold commit 65516d8. Briefs: .clavity/seams/agent-mailbox-core-test-audit.md and -test-audit-r2.md.                                                                            |
+| 2026-11-25 | 77f7fb7..26fb04f (mailbox core logic, plan 2a: eight modules and their tests) | 1      | GAPS FOUND, all refuted | The peer's three gaps each failed a logic mutant; no gap verified, no test added. Brief: .clavity/seams/agent-mailbox-plan2a-test-audit.md.                                    |
+| 2026-11-28 | 0717464..cef3913 (client state and flows, plan 2b: src/client and its tests)  | 1      | GAPS FOUND, all closed  | Fold commit cef3913 (tests only). Brief: .clavity/seams/plan2b-test-audit.md. The first two consults ended with no work (a quota stop, then model_unavailable); the third ran. |
 
 ## Notes for the 2026-11-23 audit
 
@@ -101,3 +102,21 @@ Conventions: the newest row goes at the bottom, and a `|` inside a cell is writt
   gap remains.
 - Not examined: the scanner's pattern coverage (the accepted boundary in `docs/accepted-boundaries.md`);
   storage, HTTP and file-system behaviour (plans 2b to 5).
+
+## Notes for the 2026-11-28 audit of plan 2b
+
+- The peer claimed four gaps. Each was first reproduced by a one-line logic mutant that left every
+  client test green, then closed by a test that goes red under that mutant and under no other change.
+  MG-1: `send.ts` judges the draft's origin by `draft.callDir` and `draft.workspaceDir`, but every origin
+  test drafted at the workspace root; two tests now draft in a subdirectory (a deny rule for the
+  subdirectory; a veto at the top). The driver also found that the `workspaceDir` half stayed green,
+  which the peer had not claimed. MG-2 and PP-1: `main.ts` and `realSeam` were run by no test; the new
+  `main.test.ts` runs the entry point as a child process (exit 0 and 2 on standard output, exit 3 on
+  standard error, the exit code, and the cwd, environment and home the seam reads; six mutants).
+  PP-2: the refusal text of `policy allow` for a bad directory is now asserted exactly.
+- Discarded below the floor, and checked: a 16-hex draft id collision is excluded by the width of the
+  SHA-256 prefix (`fixed.ts`, `draftId`); `realFs.readText` on a zero-byte dynamic file is reached only
+  for regular files (`seam-real.ts`, `readText`).
+- Only tests changed, so the capstone GREEN at c19ec8f still stands for the product code.
+- Not covered: the peer did not read every test line by line; Antigravity's standard input, macOS case
+  handling and a real two-process first creation of the store are still unmeasured.

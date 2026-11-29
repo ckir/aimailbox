@@ -164,6 +164,8 @@ saved on this machine as L7 (pending: needs the human). This client version cann
 not sent: the directory this draft was written in (<showPath(origin workspace directory)>) no longer exists, so no policy can be established for it; the human must confirm.
 saved on this machine as L7 (pending: needs the human). This client version cannot publish or ask; the note waits on this machine.
 ```
+
+```
 not sent: this repository has a veto file (.aimailbox-veto), which switches off sending.
 saved on this machine as L7 (local only: veto); it is shown only for lookups made from this repository.
 
@@ -431,6 +433,36 @@ After Task 8: `just check`. Then the standing disciplines apply, as for plan 2a:
 - `policy allow`'s terminal check stops a headless agent only; spec 8.4 and 8.5 already state that an agent running as the same user can edit the policy file.
 - The `Seam` is wider than 2b strictly needs (`readStdin`, `os.addresses`) because plan 5's hook entry point and plan 2c's setup reuse it; Task 1 keeps it to what Tasks 2 to 8 call, and a method nothing calls is removed at the final review.
 
+## Execution amendments (rulings made while building, 2026-11-28)
+
+These rulings were made while executing the plan and are binding on the code in `src/client/`. Where one of them and the task text above disagree, this section wins. The execution ledger kept them as R1 to R20; each line says what changed and why.
+
+- R1: `testing.ts` imports the real file system and git pieces of `seam-real.ts` (and `node:fs`/`node:os` for temporary directories): a test seam over a temporary directory needs the real file system. The Task 8 discipline scan excludes `testing.ts`.
+- R3: Task 1 also has `seam-real.test.ts` (atomic write and its mode, `readText` for a missing and an over-long file, git failing, the git child environment).
+- R4: `showPath`'s quoted form also writes a literal backslash and a literal double quote as the `u{5c}` and `u{22}` escapes (with the leading backslash), so no printed path can be mistaken for an escape. A path that is entirely printable ASCII is still printed unquoted and unchanged.
+- R5: `readText` still throws `Error("not a regular file")` for a directory, a FIFO or a device, and opens with `O_NONBLOCK` so a hostile FIFO cannot hang the client. Every caller treats a throw as "unreadable" and fails closed.
+- R6: `Workspace` has three more fields: `homeDir` (the home directory resolved), `givenCallDir` (`seam.cwd()` as given) and `givenWorkspaceDir` (git's top level as printed, or the given call directory outside a working tree). `scanContext` stays synchronous and builds `homeDirs` and `workDirs` from the given and the resolved forms, deduplicated, never `/`. The `origin/` (and `remotes/origin/`) prefix of `symbolic-ref --short refs/remotes/origin/HEAD` is stripped before the comparison with local branches. `workspaceFacts(seam)` is `factsFor(seam, seam.cwd())`.
+- R7: branches are listed with `for-each-ref --format=%(refname:lstrip=2) refs/heads` (the `short` form prints `heads/<name>` when a tag has the branch's name, which hid a private branch); `config --get-regexp` lines are parsed with `/^remote\.(.+)\.url (.*)$/`, so a remote name with a space is kept.
+- R8: a throw from `fs.readText` while reading the policy file gives the default deny with problem `not-json`, and `policy allow` refuses and never overwrites; a throw from `fs.exists` in `isVetoed` means vetoed. A dangling symbolic link named `.aimailbox-veto` is not seen as a veto (`exists` follows links and the seam has no `lstat`).
+- R9: `PolicyProblem` is `PolicyError | "too-long" | "not-json" | "unresolvable"`. A call directory or a rule directory that cannot be resolved denies with `unresolvable` and never reaches the default mode.
+- R10: `draft` without `--file` on a terminal prints the fields text and exits 2 instead of reading standard input; an unreadable `--file` exits 2 with `cannot read <path>`; any seam throw gives exit 3 with one fixed line.
+- R11: the draft id is the first 16 hex characters of the SHA-256 of `JSON.stringify([box, bytes, callDir, workspaceDir])` (a line-feed join collides when a directory name holds a line feed); the `removed forbidden characters from: <fields>` line comes directly after the first (header) line.
+- R12: a bare `npm` name typed in the wrong case is offered the visible stored `npm/` boxes that differ only by case, through the several-boxes text, also when there is exactly one (spec 6.2 rule 7: the client does not pick).
+- R13: `COMMAND_NAME` lives in `src/client/rule.ts`, not `cli.ts`, so that `draft.ts`, `send.ts`, `lookup.ts` and `status.ts` can import it without a cycle.
+- Task 8 mutant: "a seam whose `now()` throws" cannot make the removal of `runCli`'s `try` fail (`now()` is only called inside `openStore`'s own catch and inside each command's own `try`). The test that proves the catch is a seam whose `cwd()` throws during `policy show`.
+- R14, version scan (C1): the optional `version` is scanned like a text field, at draft and at the send re-scan (spec 12.1: "passed through both scans"). One helper, `scannedFields` in `fixed.ts`, lists the scanned fields for both. A finding in the version is never mechanical: the draft is saved as written.
+- R14, store creation (I1): `Seam["fs"]` has `createExclusive(path, mode): Promise<boolean>`; `openStore` creates the empty store with it, so two first runs cannot replace each other's file.
+- R14, git failing (I2): the Global Constraint "git absent means the call directory is the workspace" is amended: without git the workspace is the nearest ancestor of the call directory that has a `.git` entry (a directory or a file), else the call directory. Remotes and branches stay empty without git; private package names are read from that workspace directory (R19).
+- R14, the allow command (I3): `send` offers `aimailbox policy allow <dir>` only when `wouldAllow` says the command would allow sending for the send place and for the draft's origin (no remote deny rule, no stricter ancestor, no veto, a readable policy file). Otherwise it prints a replacement line: `a rule in the policy file denies sending from here; the human can change it by editing <showPath(policy file)>`, and with a policy-file problem it prints no command (the problem line names the cause). The line `effective mode for <dir>: <mode>` of `policy allow` is computed with that directory's own remotes and veto.
+- R14, bounded notes (I4): the box's own notes in the `draft` output are cut at `LIMITS.summariesPerGroup` with lookup's rest line (`<n> more not shown; next group: aimailbox lookup <box> --group 2`).
+- R14, other: `visibleFrom` lives in `visibility.ts`; the no-home text is one constant in `paths.ts`; argument checks that need no store (a draft id, a note number, a kind, a group number) run in the parser, so a refused command creates no store file; the discipline scan has more tokens and a separate `bun:sqlite` scan; the test seam's git also gets `GIT_CONFIG_NOSYSTEM=1`.
+- R15: `Seam.randomHex` stays although no 2b command calls it: plan 5's envelope boundary uses it.
+- R17: at the command line `read <malformed number>` exits 1 with the `no such note` text (as the Surface says), before the store is opened.
+- R18: two `send` expectations changed with I3 (a deny text without an allow command when the policy file does not parse or a remote rule denies): the old expectations offered a command that could not allow.
+- R19: `wouldAllow` ignores a vanished origin (the command is still the right next step; that draft then needs the human), and private package names are still read without git.
+- Texts the code uses that the Surface does not spell out: `draft input is not a JSON object`; `cannot read <path>`; the fixed one-line exit-3 texts; the usage text (`usage:` and the seven command forms); the refusal and failure texts of `policy allow`; the send re-scan refusal; `(no notes in this group)`; the bad group, bad installed version, bad name and bad note-number texts. They are fixed words plus validated values, and each is pinned by a test.
+- Parked at the end of execution (R16, R20; tracked in `TODO.md`): a store path that is a dangling symbolic link; `policy allow` offered when there is no home directory; the veto text naming "this repository" when the veto came from the origin; re-running a held-back draft adds a new local-only note each time; a symbolic-link `policy.json` is replaced by an atomic write; `counts()` includes rows that fail validation; a byte-order mark in a `--file` draft gives the not-a-JSON-object text; a throwing `.git` probe skips a nearer working tree; the `"too-long"` result of `readText` collides with a file whose whole content is that word; the rule line says "a rule" when no policy file exists.
+
 ## Stand-downs
 
 Adversarial panel, round 1 (the driver's solo pass, then the agy peer, 2026-11-26). Findings folded are in the plan text above; these two were not:
@@ -440,4 +472,3 @@ Adversarial panel, round 1 (the driver's solo pass, then the agy peer, 2026-11-2
 - `REJECTED` (round 6): that the plan names a field `replyTo`. The plan contains no such word (a search of the file for `replyTo` finds nothing); the field of a reply is `parentNoteNumber` in `src/core/note.ts` and the plan only says that `reply` is not a kind 2b drafts.
 
 End of plan 2b, the client's state and flows over local notes.
-```
