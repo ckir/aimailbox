@@ -43,13 +43,14 @@ Both are new forms in `src/client/cli.ts` and in its usage text. Exit codes as e
 arguments; 3 the client's own failure. Texts are fixed words plus validated values (a directory name is not a validated value: it goes through
 `showPath`).
 
-- `aimailbox setup [--harness claude|agy|all] [--dry-run]` and `aimailbox uninstall [--harness claude|agy|all] [--policy] [--store] [--dry-run]`.
-  Default `--harness` is every harness found (4.1). A run that writes or deletes (not `--dry-run`) refuses unless standard input and output are
+- `aimailbox setup [--harness claude|agy|all] [--dry-run]` and `aimailbox uninstall [--harness claude|agy|all|none] [--policy] [--store] [--dry-run]`.
+  Default `--harness` is every harness found (4.1); on uninstall, `none` touches no rule file and no launcher, so `--policy` or `--store`
+  can run alone. A run that writes or deletes (not `--dry-run`) refuses unless standard input and output are
   terminals, the same rule as `policy allow` (the Antigravity safety judge treats an agent's edit of its configuration as tampering, harness facts
   section 2; an agent must not run these). My call.
 - Output: one line per item, in a fixed order, each `<item>: <outcome>` with outcome one of `created`, `updated`, `unchanged`, `removed`,
-  `absent`, `kept`, `refused (<reason>)`, `would create` and the like under `--dry-run`; then a `next:` line only when something needs the human
-  (for example the PATH warning). When no harness is found it says so and still installs the launcher and the policy (the launcher is useful to
+  `absent`, `kept`, `refused (<reason>)`, `would create` and the like under `--dry-run`; then `next:` lines (one per need, in a fixed order) only when something needs the human
+  (the PATH warning; the check of a written launcher, 4.2). When no harness is found it says so and still installs the launcher and the policy (the launcher is useful to
   a human and to `bunx`-less runs); exit 0. My call.
 
 ### 4.1 What is installed, and where
@@ -78,7 +79,10 @@ own file belongs to setup: a human's edit inside it is overwritten by the next `
 `uninstall`. Setup writes an item only when its path is missing, or is a regular file that is ours; it rewrites an own file whose
 content differs (`updated`, so a changed rule text reaches the harness on the next run); an own file with the same content is `unchanged`.
 Anything else at the path (a file without the marker, a directory, any symbolic link, a FIFO) is `refused (not a file setup owns)` and is never
-read through, written through or removed; the other items still proceed. Nothing is written through a symbolic link below the harness
+read through, written through or removed; the other items still proceed, with one exception: a rule file is written only when the launcher
+is `created`, `updated` or `unchanged` (ours and current), because the rule tells agents to run `aimailbox`, and a refused launcher (a foreign
+file at its path, an unsafe path, a Bun too old) would leave rules that run nothing or run someone else's program. Then each rule item reads
+`refused (the launcher was refused)`, the exit is 1, and a `next:` line says what to fix. Nothing is written through a symbolic link below the harness
 directory: the harness directory itself (`<home>/.claude`, `CLAUDE_CONFIG_DIR`, `<home>/.gemini`, and the launcher's bin directory) may be a
 link or lie outside the home directory, because the human chose it (a dotfiles manager does this), but every component below it (`rules`,
 `config`, the file) must be a real directory or file, and a link there is `refused (not a file setup owns)`. Each outcome line shows the real
@@ -88,7 +92,8 @@ path that was written, through `showPath`. My call.
 
 `#!/bin/sh`, a marker comment, a guard that prints one line to standard error and exits 3 when the checkout's `main.ts` is gone or `<bun>` is
 not executable (`aimailbox: the checkout or bun is gone; run setup again with bun run src/client/main.ts setup from the checkout`; the line
-does not tell the human to run the launcher, which is the thing that failed), then `exec '<bun>' --no-env-file --config=/dev/null --tsconfig-override='<checkout>/tsconfig.json' run '<main.ts>' "$@"`. The flags are
+does not tell the human to run the launcher, which is the thing that failed), then `exec <bun> --no-env-file --config=/dev/null --tsconfig-override=<tsconfig> run <main.ts> "$@"`, where each placeholder stands for one
+complete word already quoted by `shellQuote` (`<tsconfig>` quotes the whole joined path `<checkout>/tsconfig.json`, not a piece of it). The flags are
 needed: MEASURED on 2026-11-29 (Bun 1.4.4), a plain `bun run` reads `bunfig.toml` and `.env` from the CURRENT directory, so an agent working in
 a repository that holds `bunfig.toml` with `preload` runs that code inside the client, and a `.env` there can set `AIMAILBOX_CONFIG_DIR` and so
 move the policy file; the flags above stopped both (entry in `.clavity/local-anomalies.md`). A test builds a hostile working directory and
@@ -99,14 +104,14 @@ setup, `<main.ts>` the absolute path of this checkout's `src/client/main.ts`, bo
 (unsafe path)` and nothing else is affected. After writing it, setup checks that the bin directory is in `PATH`; if not, it prints a `next:`
 line naming the directory. An older Bun would drop the isolation without a word (Bun ignores an unknown flag: MEASURED 2026-11-29, `bun
 --no-such-flag run x.ts` ran and exited 0), so setup refuses the launcher (`refused (bun too old)`) unless the running bun's version is at
-least a constant that task 0 sets from measurement. It always prints a `next:` line asking the human to run `aimailbox status` in a new shell, because setup does not
-execute the launcher itself.
+least a constant that task 0 sets from measurement. When the launcher was created or updated, it prints a `next:` line asking the human to run `aimailbox status` in a new shell,
+because setup does not execute the launcher itself.
 
 ### 4.3 Uninstall
 
 Removes, per harness chosen, only own rule files; then the launcher if it is ours AND no own rule file remains in either harness's location
-(so `uninstall --harness claude` leaves the launcher, reported `kept (the agy rule still needs it)`, and only a run that leaves no own rule
-file removes it); then prints each outcome. It never removes a directory (a rules directory may hold the human's other files, and setup
+(so `uninstall --harness claude` leaves the launcher, reported `kept (an own rule file remains: agy)` naming each harness whose own rule file
+remains, and only a run that leaves no own rule file removes it; `--harness none` always keeps it); then prints each outcome. It never removes a directory (a rules directory may hold the human's other files, and setup
 cannot know whether it created one), so a round trip can leave empty directories. It keeps the policy, the state directory and the local store
 unless `--policy` or `--store` is named, each deleting only a regular file at its path (never a link or a directory; no marker is needed because
 the flag is the explicit ask): the policy, which may hold the human's own rules, with a line saying how many rules it held; the store file and
@@ -151,7 +156,7 @@ terminal rule, because an agent must not be able to defeat it). The existing dis
 - `scripts/dogfood/score.ts` (test-only, not shipped in the client): reads transcripts, parses every line as JSON (never a regular
   expression over raw text; a transcript is untrusted text), finds shell calls whose command is an `aimailbox lookup`, and scores sessions. It
   prints counts and session identifiers only and never copies transcript text out. A lookup is counted only when the call is the shell tool's,
-  the command, split into words by a minimal shell-word reader, has `aimailbox` as a command word (after `&&`, `||`, `;`, `|` or a line break)
+  the command, split into words by a minimal shell-word reader, has `aimailbox` as a command word (the first word of the command, or the first word after `&&`, `||`, `;`, `|` or a line break)
   followed by `lookup`; text inside quotes, a here-document, `echo`, a file write or a tool result never counts, and a line that is not JSON
   is skipped and counted. The scorer counts the attempt (a call a harness denied still counts) and reports separately how many attempts
   ended in `command not found` or a denial. Tests use hostile fixtures for each of these. The two transcript shapes (Claude Code
@@ -170,8 +175,9 @@ terminal rule, because an agent must not be able to defeat it). The existing dis
 - Permissions in print mode: print mode soft-denies a shell call that needs approval unless an allow rule or the skip flag covers it (harness
   facts, "No human reachable"), so without a grant the shims and the lookup would never run and the test would measure nothing. `run.ts`
   gives each session one per-invocation grant for the shell tool only, in the scratch directory, and never edits the owner's settings. Which
-  grant each harness offers (Claude Code's allowed-tools flag; for `agy` possibly only the skip-everything flag) is measured in task 0. If
-  `agy` offers only the skip-everything flag, the builder stops and brings the owner that fact, because the flag lets the agent run any
+  grant each harness offers is measured in task 0. Already measured on 2026-11-29: `agy` 1.5.18's `--help` lists
+  `--dangerously-skip-permissions` ("auto-approve all tool permission requests") and no narrower grant, plus `--continue`,
+  `--conversation` and `--print-timeout`; so unless task 0 finds a narrower grant, the builder stops and brings the owner that fact, because the flag lets the agent run any
   command as the owner's user in their real home; the options are a narrower grant, running that harness's suite under a throwaway
   operating-system user, or dropping that harness from the suite. The report states the grant used.
 - Bounds: every session has a turn limit and a wall-clock timeout; `run.ts` writes one result record per finished session (harness, version,
@@ -216,7 +222,10 @@ fails (10).
 Calls made after the panel (2026-11-29): setup creates the empty state directory, spec 9.1 rule 2 (4.1); the harness directory may be a link,
 anything below it may not (4.1); uninstall keeps the launcher while any own rule file remains and never removes a directory (4.3); the
 launcher guard also checks `<bun>` and its message does not point at the launcher (4.2); setup does not run the launcher and asks the human to
-(4.2); setup refuses the launcher under a Bun older than the measured floor, because Bun ignores unknown flags silently (4.2); per-session permission grant, bounds, resumable results, a marked synthetic root and the scorer's counting rule (7); the "false alarms
+(4.2); rule files are written only when the launcher is ours and current, so a refused launcher refuses the rules too, exit 1 (4.1);
+`uninstall --harness none` so `--policy` and `--store` can run alone (4); a link anywhere below the harness directory stays refused even
+though a dotfiles layout could use one (checked: on this owner's machine `~/.claude` and `~/.gemini/config` are real directories; loosening
+is a later, reversible call for the owner) (4.1); setup refuses the launcher under a Bun older than the measured floor, because Bun ignores unknown flags silently (4.2); per-session permission grant, bounds, resumable results, a marked synthetic root and the scorer's counting rule (7); the "false alarms
 <= 5 percent" threshold is read as an observed rate unless the owner enlarges the control arm (7); this run measures the first bullet of
 spec 13.2 only (7).
 
