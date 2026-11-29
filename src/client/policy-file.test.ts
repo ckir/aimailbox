@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { LIMITS } from "../core/limits.ts";
 import type { Resolution } from "../core/policy.ts";
 import { DEFAULT_POLICY, policyPermission } from "../core/policy.ts";
+import { showPath } from "./paths.ts";
 import type { Decision } from "./policy-file.ts";
 import {
 	allowDirectory,
@@ -689,7 +690,10 @@ describe("allowDirectory", () => {
 		env.seam.setInteractive(true);
 		for (const bad of ["work", "./work", "", "~/work"]) {
 			const r = await allowDirectory(env.seam, bad);
-			expect<unknown>(r.exit).toBe(2);
+			expect<unknown>(r).toEqual({
+				text: `policy allow needs an absolute directory path without a NUL character; got ${showPath(bad)}`,
+				exit: 2,
+			});
 		}
 		expect<unknown>(fs.existsSync(env.file)).toBe(false);
 	});
@@ -701,7 +705,11 @@ describe("allowDirectory", () => {
 			env.seam,
 			`${env.work}${String.fromCharCode(0)}x`,
 		);
-		expect<unknown>(r.exit).toBe(2);
+		const nul = `${env.work}${String.fromCharCode(0)}x`;
+		expect<unknown>(r).toEqual({
+			text: `policy allow needs an absolute directory path without a NUL character; got ${showPath(nul)}`,
+			exit: 2,
+		});
 		expect<unknown>(fs.existsSync(env.file)).toBe(false);
 	});
 

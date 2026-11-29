@@ -1059,6 +1059,48 @@ describe("the stricter of the send call and the draft's origin", () => {
 			exit: 1,
 		});
 	});
+
+	test("drafted in a subdirectory under a deny rule for that subdirectory, sent from elsewhere: the origin's own call directory is judged (test audit MG-1)", async () => {
+		const env = await setup();
+		fs.mkdirSync(path.join(work, ".git"));
+		const sub = path.join(work, "sub", "deep");
+		fs.mkdirSync(sub, { recursive: true });
+		// the workspace root is allowed; only the directory the draft was made in is denied
+		writePolicy(
+			policy("allow", [
+				{ directory: work, mode: "allow" },
+				{ directory: sub, mode: "deny" },
+				{ directory: other, mode: "allow" },
+			]),
+		);
+		const id = await draftOn(env, env.at(sub));
+		expect<unknown>(stored(env, id).callDir).toBe(sub);
+		expect<unknown>(stored(env, id).workspaceDir).toBe(work);
+		const result = await runSend(env.at(other), env.store, id);
+		expect<unknown>(result.exit).toBe(1);
+		expect<unknown>(
+			result.text.startsWith(
+				`not sent: the policy denies sending from ${showPath(sub)} (deny).`,
+			),
+		).toBe(true);
+		expectNote(env, 1, "pending", "policy");
+	});
+
+	test("drafted in a subdirectory of a repository with a veto at its top, sent from elsewhere: the origin's workspace directory is checked for the veto (test audit MG-1)", async () => {
+		const env = await setup();
+		writePolicy(policy("allow"));
+		fs.mkdirSync(path.join(work, ".git"));
+		const sub = path.join(work, "sub", "deep");
+		fs.mkdirSync(sub, { recursive: true });
+		// the veto is added at the origin's root after the draft; the sender has none
+		const id = await draftOn(env, env.at(sub));
+		fs.writeFileSync(path.join(work, ".aimailbox-veto"), "");
+		expect<unknown>(await runSend(env.at(other), env.store, id)).toEqual({
+			text: vetoText(),
+			exit: 1,
+		});
+		expectNote(env, 1, "local-only", "veto");
+	});
 });
 
 describe("a vanished origin (9.6 rule 4)", () => {
