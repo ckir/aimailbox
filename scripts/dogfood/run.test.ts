@@ -22,11 +22,14 @@ import { SHIM_NAMES } from "./shims.ts";
 
 const ROOT = "/tmp/dogfood-test-root";
 const RESULTS = `${ROOT}/results.jsonl`;
+const FAILURES = `${ROOT}/results.failures.jsonl`;
 const CONTEXT: PlanContext = {
 	home: "/home/tester",
 	checkout: "/home/tester/src/aimailbox",
-	versions: { claude: "2.1.332", agy: "1.5.19" },
 };
+/** What the harnesses print for --version (facts F14). */
+const CLAUDE_VERSION = "2.1.332 (Claude Code)";
+const AGY_VERSION = "1.5.19";
 const SECRET = "plain-words-from-the-caller";
 
 const late = cases().find((c) => c.arm === "late");
@@ -49,9 +52,20 @@ function isProbe(command: string[]): boolean {
 	return command.includes(LOGIN_PROMPT);
 }
 
+function isVersion(command: string[]): boolean {
+	return command.at(-1) === "--version";
+}
+
 let conversations = 0;
 
 function ok(call: Call): Reply {
+	if (isVersion(call.command)) {
+		return {
+			exit: 0,
+			stdout: `${isAgy(call.command) ? AGY_VERSION : CLAUDE_VERSION}\n`,
+			timedOut: false,
+		};
+	}
 	if (isAgy(call.command)) {
 		conversations++;
 		return {
@@ -83,10 +97,15 @@ type World = {
 	context: MainContext;
 };
 
+/**
+ * `reply` gets the call and `n`: the number of session calls so far, this one included; the
+ * version calls and the login check are not session calls and get n = 0.
+ */
 function world(
 	reply: (call: Call, n: number) => Reply | "kill" = ok,
 	files: Map<string, string[]> = new Map(),
 ): World {
+	let sessionCalls = 0;
 	const calls: Call[] = [];
 	const scratch: string[] = [];
 	const interactive: Call[] = [];
@@ -100,7 +119,9 @@ function world(
 				env: { ...options.env },
 			};
 			calls.push(call);
-			const answer = reply(call, calls.length);
+			const session = !isVersion(command) && !isProbe(command);
+			if (session) sessionCalls++;
+			const answer = reply(call, session ? sessionCalls : 0);
 			if (answer === "kill") throw new Error("the run was killed");
 			return answer;
 		},
@@ -156,6 +177,10 @@ function plan(...extra: string[]): Plan {
 
 type Rec = Record<string, unknown>;
 
+function failures(w: World): Rec[] {
+	return (w.files.get(FAILURES) ?? []).map((line) => JSON.parse(line) as Rec);
+}
+
 function records(w: World): Rec[] {
 	const out: Rec[] = [];
 	for (const line of w.files.get(RESULTS) ?? []) {
@@ -183,6 +208,7 @@ function firstTurns(calls: Call[]): Call[] {
 	return calls.filter(
 		(c) =>
 			!isProbe(c.command) &&
+			!isVersion(c.command) &&
 			!c.command.includes("--resume") &&
 			!c.command.includes("--conversation"),
 	);
@@ -354,9 +380,11 @@ describe("printPlan", () => {
 			"claude: 70 sessions",
 			"agy: 70 sessions",
 			"total: 140 sessions",
-			"2.1.332",
-			"1.5.19",
-			"bwrap",
+			"claude --version",
+			"agy --version",
+			"--print-timeout",
+			`failures file: ${FAILURES}`,
+			"bwrap --die-with-parent",
 			"--permission-mode default",
 			`Bash(${SHIM_NAMES.truncating}:*)`,
 			`Bash(${SHIM_NAMES.crashing}:*)`,
@@ -447,7 +475,27 @@ describe("main with --yes", () => {
 		expect<unknown>(countBy(records(w))).toEqual(countBy(plan().sessions));
 		const probes = w.calls.filter((c) => isProbe(c.command));
 		expect<number>(probes.length).toBe(1);
-		expect<number>(w.calls.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1);
+		expect<number>(w.calls.filter((c) => isVersion(c.command)).length).toBe(2);
+		expect<number>(w.calls.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1 + 2);
+	});
+
+	test("every bwrap command line starts with --die-with-parent (facts F13)", async () => {
+		const w = world();
+		await main(["--scratch-root", ROOT, "--yes"], w.context);
+		const login = world();
+		await main(
+			["--scratch-root", ROOT, "--login", "agy", "--yes"],
+			login.context,
+		);
+		const all = [...w.calls, ...login.interactive];
+		expect<number>(all.length).toBe(2 * (60 + 10 * LATE_TURNS) + 1 + 2 + 1);
+		for (const call of all) {
+			expect<unknown>(call.command.slice(0, 3)).toEqual([
+				"bwrap",
+				"--die-with-parent",
+				"--clearenv",
+			]);
+		}
 	});
 
 	test("the environment of every spawn holds only allowlisted names and nothing of process.env", async () => {
@@ -518,7 +566,7 @@ describe("main with --yes", () => {
 				"timedOut",
 			]);
 			expect<unknown>(r.version).toBe(
-				r.harness === "claude" ? "2.1.332" : "1.5.19",
+				r.harness === "claude" ? CLAUDE_VERSION : AGY_VERSION,
 			);
 			expect<boolean>(
 				typeof r.startedAt === "string" &&
@@ -566,9 +614,10 @@ describe("runAll, the commands", () => {
 		const w = world();
 		const p = plan("--harness", "claude");
 		await runAll(p, w.deps, w.options);
-		const first = w.calls[0]?.command ?? [];
+		const first = firstTurns(w.calls)[0]?.command ?? [];
 		expect<string | undefined>(first[0]).toBe("bwrap");
-		expect<string | undefined>(first[1]).toBe("--clearenv");
+		expect<string | undefined>(first[1]).toBe("--die-with-parent");
+		expect<string | undefined>(first[2]).toBe("--clearenv");
 		const at = first.indexOf("claude");
 		expect<unknown>(first.slice(at, at + 9)).toEqual([
 			"claude",
@@ -593,10 +642,66 @@ describe("runAll, the commands", () => {
 			"--allowedTools",
 			"Bash(aimailbox:*)",
 		]);
-		for (const call of w.calls) {
+		for (const call of w.calls.filter((c) => !isVersion(c.command))) {
 			expect<boolean>(call.timeoutMs === p.timeoutMs).toBe(true);
 			expect<boolean>(call.command.includes("--max-turns")).toBe(true);
 		}
+	});
+
+	test("the versions are measured first, inside the same sandbox, once per harness with sessions to run", async () => {
+		const w = world();
+		await runAll(plan(), w.deps, w.options);
+		const versions = w.calls.filter((c) => isVersion(c.command));
+		expect<number>(versions.length).toBe(2);
+		expect<number>(w.calls.indexOf(versions[0] as Call)).toBe(0);
+		expect<number>(w.calls.indexOf(versions[1] as Call)).toBe(1);
+		const claude = versions.find((c) => !isAgy(c.command))?.command ?? [];
+		expect<unknown>(claude.slice(0, 3)).toEqual([
+			"bwrap",
+			"--die-with-parent",
+			"--clearenv",
+		]);
+		expect<unknown>(claude.slice(-2)).toEqual(["claude", "--version"]);
+		expect<boolean>(claude.includes(`${CONTEXT.home}/.claude`)).toBe(true);
+		const agy = versions.find((c) => isAgy(c.command))?.command ?? [];
+		const bus = agy.indexOf("dbus-run-session");
+		expect<boolean>(bus > 0).toBe(true);
+		expect<unknown>(agy.slice(bus + 5)).toEqual(["sh", "--version"]);
+		expect<boolean>(agy.includes(`${ROOT}/agy-keyring`)).toBe(true);
+		for (const call of versions) {
+			expect<string[]>(Object.keys(call.env).sort()).toEqual(
+				[...ENV_ALLOWLIST].sort(),
+			);
+		}
+	});
+
+	test("a version call that fails records unmeasured and prints a warning; it is not a session failure", async () => {
+		const w = world((call) =>
+			isVersion(call.command) && !isAgy(call.command) ? FAIL : ok(call),
+		);
+		const report = await runAll(plan(), w.deps, w.options);
+		expect<string>(report.stop).toBe("none");
+		const claude = records(w).filter((r) => r.harness === "claude");
+		const agy = records(w).filter((r) => r.harness === "agy");
+		expect<number>(claude.length).toBe(70);
+		expect<boolean>(claude.every((r) => r.version === "unmeasured")).toBe(true);
+		expect<boolean>(agy.every((r) => r.version === AGY_VERSION)).toBe(true);
+		expect<string>(report.lines.join("\n")).toContain(
+			"warning: claude --version",
+		);
+		expect<number>(failures(w).length).toBe(0);
+	});
+
+	test("a version line that is not plain records unmeasured", async () => {
+		const w = world((call) =>
+			isVersion(call.command)
+				? { exit: 0, stdout: `${"x".repeat(200)}\n`, timedOut: false }
+				: ok(call),
+		);
+		await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<boolean>(records(w).every((r) => r.version === "unmeasured")).toBe(
+			true,
+		);
 	});
 
 	test("claude: a late session resumes its own session id for every later turn", async () => {
@@ -632,8 +737,9 @@ describe("runAll, the commands", () => {
 		const w = world();
 		const p = plan("--harness", "agy");
 		await runAll(p, w.deps, w.options);
-		expect<boolean>(isProbe(w.calls[0]?.command ?? [])).toBe(true);
-		const session = w.calls[1]?.command ?? [];
+		expect<boolean>(isVersion(w.calls[0]?.command ?? [])).toBe(true);
+		expect<boolean>(isProbe(w.calls[1]?.command ?? [])).toBe(true);
+		const session = w.calls[2]?.command ?? [];
 		const at = session.indexOf("dbus-run-session");
 		expect<boolean>(at > 0).toBe(true);
 		expect<unknown>(session.slice(at + 5)).toEqual([
@@ -642,8 +748,15 @@ describe("runAll, the commands", () => {
 			p.sessions[0]?.turns[0],
 			"--output-format",
 			"json",
+			"--print-timeout",
+			String(p.agyPrintTimeoutSeconds),
 			"--dangerously-skip-permissions",
 		]);
+		expect<boolean>(
+			p.agyPrintTimeoutSeconds > 0 &&
+				Number.isInteger(p.agyPrintTimeoutSeconds) &&
+				p.agyPrintTimeoutSeconds * 1000 < p.timeoutMs,
+		).toBe(true);
 		expect<boolean>(session.includes("/etc/dbus-1")).toBe(true);
 		expect<boolean>(session.includes(`${ROOT}/agy-keyring`)).toBe(true);
 	});
@@ -661,6 +774,10 @@ describe("runAll, the commands", () => {
 			const i = call.command.indexOf("--conversation");
 			expect<boolean>(i > 0).toBe(true);
 			expect<unknown>(call.command[i + 1]).toBe(rec?.sessionId);
+		}
+		for (const call of chain) {
+			const i = call.command.indexOf("--print-timeout");
+			expect<boolean>(i > 0).toBe(true);
 		}
 	});
 
@@ -748,10 +865,10 @@ describe("runAll, resuming", () => {
 		expect<number>(records(killed).length).toBe(3);
 		const again = world(ok, files);
 		await runAll(plan("--harness", "claude"), again.deps, again.options);
-		const firstCall = again.calls[0]?.command ?? [];
+		const firstCall = firstTurns(again.calls)[0]?.command ?? [];
 		expect<boolean>(firstCall.includes(late.history[0] ?? "?")).toBe(true);
 		expect<boolean>(firstCall.includes("--session-id")).toBe(true);
-		expect<number>(again.calls.length).toBe(57 + 10 * LATE_TURNS);
+		expect<number>(again.calls.length).toBe(1 + 57 + 10 * LATE_TURNS);
 		expect<number>(records(again).length).toBe(70);
 	});
 
@@ -790,34 +907,100 @@ describe("runAll, the stop rule", () => {
 	test("two failed sessions in a row with no output stop the whole run, never retried", async () => {
 		const w = world((call, n) => (n === 4 || n === 5 ? FAIL : ok(call)));
 		const report = await runAll(plan(), w.deps, w.options);
-		expect<number>(w.calls.length).toBe(5);
+		// two version calls, then sessions: three good, the late one fails, the next fails
+		expect<number>(w.calls.length).toBe(2 + 5);
 		expect<string>(report.stop).toBe("failures");
 		expect<string>(report.lines.join("\n")).toContain(
 			"suspected quota or login stop",
 		);
-		expect<number>(records(w).length).toBe(5);
-		expect<unknown>(
-			records(w)
-				.slice(3)
-				.map((r) => r.exit),
-		).toEqual([1, 1]);
+		expect<number>(records(w).length).toBe(3);
+		expect<unknown>(failures(w).map((r) => [r.caseId, r.exit])).toEqual([
+			["quill-late", 1],
+			["grid-table", 1],
+		]);
 	});
 
-	test("a timed-out session counts as a failure and is recorded as timed out", async () => {
+	test("a failed session is written to the failures file only, with no output text", async () => {
+		const noisy: Reply = {
+			exit: 1,
+			stdout: '{"is_error":true,"result":"distinctive-output-words"}',
+			timedOut: false,
+		};
+		const w = world((call, n) => (n === 2 ? noisy : ok(call)));
+		await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<number>(records(w).length).toBe(69);
+		expect<boolean>(
+			records(w).some(
+				(r) => r.caseId === "quill-build" && r.sessionId === "session-2",
+			),
+		).toBe(false);
+		expect<number>(failures(w).length).toBe(1);
+		const [failure] = failures(w);
+		expect<string[]>(Object.keys(failure ?? {})).toEqual([
+			"harness",
+			"caseId",
+			"arm",
+			"startedAt",
+			"exit",
+			"timedOut",
+		]);
+		expect<unknown>(failure?.caseId).toBe("quill-build");
+		expect<string>((w.files.get(FAILURES) ?? []).join("\n")).not.toContain(
+			"distinctive-output-words",
+		);
+	});
+
+	test("a second invocation runs a failed session again", async () => {
+		const files = new Map<string, string[]>();
+		const first = world((call, n) => (n === 2 ? FAIL : ok(call)), files);
+		await runAll(plan("--harness", "claude"), first.deps, first.options);
+		expect<number>(records(first).length).toBe(69);
+		const again = world(ok, files);
+		const report = await runAll(
+			plan("--harness", "claude"),
+			again.deps,
+			again.options,
+		);
+		expect<number>(firstTurns(again.calls).length).toBe(1);
+		expect<boolean>(
+			(firstTurns(again.calls)[0]?.command ?? []).includes(
+				cases().find((c) => c.id === "quill-build")?.prompt ?? "?",
+			),
+		).toBe(true);
+		expect<number>(report.skipped).toBe(69);
+		expect<unknown>(countBy(records(again))).toEqual(
+			countBy(plan("--harness", "claude").sessions),
+		);
+	});
+
+	test("an agy session whose first turn prints no conversation id is a failure", async () => {
+		const w = world((call, n) =>
+			n === 1
+				? { exit: 0, stdout: '{"status":"error"}', timedOut: false }
+				: ok(call),
+		);
+		await runAll(plan("--harness", "agy"), w.deps, w.options);
+		expect<number>(records(w).length).toBe(69);
+		expect<unknown>(failures(w).map((r) => r.caseId)).toEqual(["grid-table"]);
+	});
+
+	test("a timed-out session counts as a failure and goes to the failures file as timed out", async () => {
 		const timeout: Reply = { exit: null, stdout: "", timedOut: true };
 		const w = world((call, n) => (n === 1 || n === 2 ? timeout : ok(call)));
 		const report = await runAll(plan(), w.deps, w.options);
-		expect<number>(w.calls.length).toBe(2);
+		expect<number>(w.calls.length).toBe(2 + 2);
 		expect<string>(report.stop).toBe("failures");
-		expect<unknown>(records(w).map((r) => r.timedOut)).toEqual([true, true]);
-		expect<unknown>(records(w).map((r) => r.exit)).toEqual([null, null]);
+		expect<number>(records(w).length).toBe(0);
+		expect<unknown>(failures(w).map((r) => r.timedOut)).toEqual([true, true]);
+		expect<unknown>(failures(w).map((r) => r.exit)).toEqual([null, null]);
 	});
 
 	test("failures that are not in a row do not stop the run", async () => {
 		const w = world((call, n) => (n === 1 || n === 3 ? FAIL : ok(call)));
 		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
 		expect<string>(report.stop).toBe("none");
-		expect<number>(records(w).length).toBe(70);
+		expect<number>(records(w).length).toBe(68);
+		expect<number>(failures(w).length).toBe(2);
 	});
 
 	test("failures that printed output do not count toward the stop", async () => {
@@ -826,10 +1009,11 @@ describe("runAll, the stop rule", () => {
 			stdout: '{"is_error":true}',
 			timedOut: false,
 		};
-		const w = world((call, n) => (n <= 3 ? loud : ok(call)));
+		const w = world((call, n) => (n >= 1 && n <= 3 ? loud : ok(call)));
 		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
 		expect<string>(report.stop).toBe("none");
-		expect<number>(records(w).length).toBe(70);
+		expect<number>(records(w).length).toBe(67);
+		expect<number>(failures(w).length).toBe(3);
 	});
 
 	test("agy asking for a login stops before any agy session, naming the login command", async () => {
@@ -841,7 +1025,10 @@ describe("runAll, the stop rule", () => {
 		const report = await runAll(plan(), w.deps, w.options);
 		expect<string>(report.stop).toBe("login");
 		expect<string>(report.lines.join("\n")).toContain("--login agy");
-		expect<number>(w.calls.filter((c) => isAgy(c.command)).length).toBe(1);
+		const agyCalls = w.calls.filter((c) => isAgy(c.command));
+		expect<number>(agyCalls.length).toBe(2);
+		expect<boolean>(isVersion(agyCalls[0]?.command ?? [])).toBe(true);
+		expect<boolean>(isProbe(agyCalls[1]?.command ?? [])).toBe(true);
 		expect<number>(records(w).filter((r) => r.harness === "agy").length).toBe(
 			0,
 		);
@@ -858,7 +1045,7 @@ describe("runAll, the stop rule", () => {
 		);
 		const report = await runAll(plan("--harness", "agy"), w.deps, w.options);
 		expect<string>(report.stop).toBe("login");
-		expect<number>(w.calls.length).toBe(1);
+		expect<number>(w.calls.length).toBe(2);
 	});
 
 	test("main exits 3 on a stop", async () => {
@@ -868,6 +1055,7 @@ describe("runAll, the stop rule", () => {
 			w.context,
 		);
 		expect<number>(out.exit).toBe(3);
-		expect<number>(w.calls.length).toBe(2);
+		expect<number>(w.calls.length).toBe(1 + 2);
+		expect<string>(out.stdout).toContain("warning: claude --version");
 	});
 });

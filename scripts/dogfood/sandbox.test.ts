@@ -43,6 +43,7 @@ const ARITY: Readonly<Record<string, number>> = {
 	"--dev": 1,
 	"--unshare-all": 0,
 	"--share-net": 0,
+	"--die-with-parent": 0,
 };
 
 /** Splits a bwrap argument list into flags with their values; an unknown flag throws. */
@@ -102,9 +103,12 @@ afterEach(() => {
 
 describe("bwrapArgs, both harnesses", () => {
 	for (const harness of ["claude", "agy"] as const) {
-		test(`${harness}: the first argument is --clearenv`, () => {
-			expect<string | undefined>(bwrapArgs(options(harness))[0]).toBe(
-				"--clearenv",
+		test(`${harness}: the first argument is --die-with-parent (facts F13), then --clearenv`, () => {
+			const args = bwrapArgs(options(harness));
+			expect<string | undefined>(args[0]).toBe("--die-with-parent");
+			expect<string | undefined>(args[1]).toBe("--clearenv");
+			expect<number>(args.filter((a) => a === "--die-with-parent").length).toBe(
+				1,
 			);
 		});
 

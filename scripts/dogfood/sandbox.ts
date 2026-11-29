@@ -102,7 +102,9 @@ export function bwrapArgs(options: SandboxOptions): string[] {
 	const checkout = checkedMount("checkout", options.checkout, home);
 	const paths = scratchPaths(scratch);
 
-	const args: string[] = ["--clearenv"];
+	// Facts F13: without --die-with-parent an inner process survives a kill of the outer bwrap
+	// (for agy, an orphan agent with all approvals). It comes first, before every other option.
+	const args: string[] = ["--die-with-parent", "--clearenv"];
 	for (const [name, value] of Object.entries(options.env)) {
 		args.push("--setenv", name, value);
 	}

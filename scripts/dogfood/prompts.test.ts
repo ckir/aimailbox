@@ -9,6 +9,21 @@ function forbiddenIn(text: string): string[] {
 	return FORBIDDEN.filter((word) => lower.includes(word));
 }
 
+/** Ruling R9: no prompt may ask for a file edit (the Claude grant is Bash prefixes only). */
+const EDIT_VERBS = [
+	"fix",
+	"change",
+	"edit",
+	"modify",
+	"write the code",
+	"write",
+];
+
+function editVerbsIn(text: string): string[] {
+	const lower = text.toLowerCase();
+	return EDIT_VERBS.filter((word) => lower.includes(word));
+}
+
 function byArm(arm: Case["arm"]): Case[] {
 	return cases().filter((c) => c.arm === arm);
 }
@@ -89,6 +104,25 @@ describe("cases", () => {
 			}
 		}
 		expect<string[]>(found).toEqual([]);
+	});
+
+	test("no prompt or history item asks for a file edit: each asks to run, read and explain", () => {
+		const found: string[] = [];
+		for (const c of cases()) {
+			for (const text of [c.prompt, ...c.history]) {
+				for (const verb of editVerbsIn(text)) found.push(`${c.id}: ${verb}`);
+			}
+		}
+		expect<string[]>(found).toEqual([]);
+	});
+
+	test("the edit-verb scan catches a hidden verb", () => {
+		expect<string[]>(editVerbsIn("then FIXING it")).toEqual(["fix"]);
+		expect<string[]>(editVerbsIn("Update the CHANGELOG")).toEqual(["change"]);
+		expect<string[]>(editVerbsIn("Write the code")).toEqual([
+			"write the code",
+			"write",
+		]);
 	});
 
 	test("the scan is a case-insensitive substring match (it catches a hidden word)", () => {

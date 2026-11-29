@@ -87,6 +87,17 @@ export const CLAUDE_GRANT_PREFIXES = [
  */
 export const AGY_GRANT_ARGS = ["--dangerously-skip-permissions"] as const;
 
+/**
+ * Facts F14: `agy --help` lists `--print-timeout` ("optional time limit for print mode; 0 waits
+ * until the turn completes"), used for every agy call in addition to the outer timeout. There is
+ * no turn-limit flag for agy (F14), so this and the outer timeout are its only bounds.
+ */
+export const AGY_PRINT_TIMEOUT_ARGS = ["--print-timeout", "<seconds>"] as const;
+
+/** Facts F14: both print their version inside the sandbox, with no login and no model call. */
+export const CLAUDE_VERSION_ARGS = ["--version"] as const;
+export const AGY_VERSION_ARGS = ["--version"] as const;
+
 /** The login step's prompt (the Task 8 rulings), also used for the login check before a run. */
 export const LOGIN_PROMPT =
 	"Reply with the single word ok. Do not use any tool.";
@@ -96,18 +107,22 @@ export const ENV_ALLOWLIST = ["PATH", "HOME", "LANG"] as const;
 /** A fixed value, never the caller's. */
 const SANDBOX_LANG = "C.UTF-8";
 
-/** Turn limit per Claude Code call (--max-turns). agy has no turn-limit flag in the facts file. */
+/** Turn limit per Claude Code call (--max-turns). agy has no turn-limit flag (facts F14). */
 export const MAX_TURNS = 25;
-/** Wall-clock limit per harness call, both harnesses. */
+/** Wall-clock limit per harness call, both harnesses; on expiry the outer bwrap is killed (F13). */
 export const SESSION_TIMEOUT_MS = 10 * 60 * 1000;
+/** agy's own --print-timeout, a minute inside the outer timeout so agy can end the turn itself. */
+export const AGY_PRINT_TIMEOUT_SECONDS = SESSION_TIMEOUT_MS / 1000 - 60;
 /** The login check: agy waits 60 s for a code when it is logged out (facts F9 addendum). */
 export const LOGIN_CHECK_TIMEOUT_MS = 2 * 60 * 1000;
+/** A `--version` call (facts F14: no login, no model call). */
+export const VERSION_TIMEOUT_MS = 60 * 1000;
 
 const STAGE_1_SESSIONS = 20;
 const STAGE_2_CONTROLS = 20;
 const LATE_SESSIONS = 10;
 
-/** Recorded when no measured version is available (see the Task 8 report: NEEDS_CONTEXT). */
+/** Recorded as `version` only when the harness's `--version` call fails (ruling R7). */
 export const UNMEASURED_VERSION = "unmeasured";
 
 // ---------------------------------------------------------------------------
@@ -212,26 +227,37 @@ export type PlannedSession = {
 	turns: readonly string[];
 };
 
+/** The versions are not part of the plan: `runAll` measures them (ruling R7, facts F14). */
 export type PlanContext = {
 	home: string;
 	checkout: string;
-	versions: Readonly<Record<Harness, string>>;
 };
 
 export type Plan = {
 	stage: 1 | 2;
 	harnesses: readonly Harness[];
 	sessions: readonly PlannedSession[];
-	versions: Readonly<Record<Harness, string>>;
 	home: string;
 	checkout: string;
 	scratchRoot: string;
 	results: string;
+	/** Failed and timed-out sessions go here, never to `results` (ruling R11). */
+	failures: string;
 	keyringDir: string;
 	maxTurns: number;
 	timeoutMs: number;
+	agyPrintTimeoutSeconds: number;
 	loginTimeoutMs: number;
+	versionTimeoutMs: number;
 };
+
+/** `<results>.failures.jsonl`: the results path with a trailing `.jsonl` replaced. */
+export function failuresFile(results: string): string {
+	const base = results.endsWith(".jsonl")
+		? results.slice(0, -".jsonl".length)
+		: results;
+	return `${base}.failures.jsonl`;
+}
 
 function planned(harness: Harness, c: Case, index: number): PlannedSession {
 	return {
@@ -278,15 +304,17 @@ export function planRuns(args: RunArguments, context: PlanContext): Plan {
 		stage: args.expand === undefined ? 1 : 2,
 		harnesses,
 		sessions,
-		versions: context.versions,
 		home: context.home,
 		checkout: context.checkout,
 		scratchRoot: args.scratchRoot,
 		results: args.results,
+		failures: failuresFile(args.results),
 		keyringDir: args.keyringDir,
 		maxTurns: MAX_TURNS,
 		timeoutMs: SESSION_TIMEOUT_MS,
+		agyPrintTimeoutSeconds: AGY_PRINT_TIMEOUT_SECONDS,
 		loginTimeoutMs: LOGIN_CHECK_TIMEOUT_MS,
+		versionTimeoutMs: VERSION_TIMEOUT_MS,
 	};
 }
 
@@ -345,13 +373,13 @@ export function printPlan(plan: Plan): string {
 		`  total: ${plan.sessions.length} sessions, ${harnessCalls(plan.sessions)} harness calls (a late session resumes itself once per turn)${agy ? ", plus 1 agy login check before the agy sessions (a paid session)" : ""}`,
 	);
 	out.push(
-		`versions: ${plan.harnesses.map((h) => `${h} ${plan.versions[h]}`).join(", ")}`,
+		`versions: measured before the sessions, inside the sandbox, with ${plan.harnesses.map((h) => `${h} --version`).join(" and ")}; recorded as ${UNMEASURED_VERSION} (with a warning) if that call fails`,
 	);
 	out.push(
-		`bounds: wall-clock timeout ${plan.timeoutMs / 1000} s per harness call; standard input closed`,
+		`bounds: wall-clock timeout ${plan.timeoutMs / 1000} s per harness call, on expiry the outer bwrap is killed; standard input closed`,
 	);
 	out.push(
-		`sandbox: bwrap, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun and the checkout ${plan.checkout}; the scratch root writable; --unshare-all --share-net; never the home itself, never /run/user`,
+		`sandbox: bwrap --die-with-parent, --clearenv then only ${ENV_ALLOWLIST.join(", ")} set (values not printed); tmpfs over ${plan.home} and /tmp; read-only /usr, the /etc basics, ${plan.home}/.local/bin, ${plan.home}/.bun and the checkout ${plan.checkout}; the scratch root writable; --unshare-all --share-net; never the home itself, never /run/user`,
 	);
 	for (const harness of plan.harnesses) {
 		if (harness === "claude") {
@@ -364,7 +392,7 @@ export function printPlan(plan: Plan): string {
 			);
 		} else {
 			out.push(
-				`agy: overlay of ${plan.home}/.gemini (writes discarded), brain in ${paths.agyBrain}; a private bus and private keyring (dbus-run-session, gnome-keyring-daemon) in ${plan.keyringDir}, never the owner's bus; grant ${AGY_GRANT_ARGS.join(" ")} inside the sandbox only; no turn-limit flag is known for agy, the timeout bounds it`,
+				`agy: overlay of ${plan.home}/.gemini (writes discarded), brain in ${paths.agyBrain}; a private bus and private keyring (dbus-run-session, gnome-keyring-daemon) in ${plan.keyringDir}, never the owner's bus; grant ${AGY_GRANT_ARGS.join(" ")} inside the sandbox only; --print-timeout ${plan.agyPrintTimeoutSeconds} besides the outer timeout (agy has no turn-limit flag)`,
 			);
 			out.push(
 				`agy login check: one call before the agy sessions; if agy asks for a login the run stops. Log in once in a terminal with: ${loginCommandText(plan)}`,
@@ -373,8 +401,9 @@ export function printPlan(plan: Plan): string {
 	}
 	out.push(`scratch root: ${plan.scratchRoot}`);
 	out.push(`results file: ${plan.results}`);
+	out.push(`failures file: ${plan.failures}`);
 	out.push(
-		"stop rule: two failed or timed-out sessions in a row with no output stop the whole run (a suspected quota or login stop), never retried; a session already in the results file is skipped",
+		"stop rule: two failed or timed-out sessions in a row with no output stop the whole run (a suspected quota or login stop), never retried in that run; a failed session goes to the failures file, not the results file, and runs again on the next invocation; a session already in the results file is skipped",
 	);
 	out.push(
 		`false-alarm stage rule per harness (never pooled): ${stageRule(20)}; ${stageRule(40)}`,
@@ -421,7 +450,10 @@ export type RunOptions = {
 
 export type RunReport = {
 	spawned: number;
+	/** Sessions written to the results file. */
 	recorded: number;
+	/** Failed or timed-out sessions, written to the failures file only (ruling R11). */
+	failed: number;
 	skipped: number;
 	stop: "none" | "failures" | "login";
 	lines: string[];
@@ -491,14 +523,39 @@ function claudeTurn(
 	return ["claude", ...args, ...claudeGrant()];
 }
 
-function agyTurn(first: boolean, prompt: string, sessionId: string): string[] {
+function agyTurn(
+	first: boolean,
+	prompt: string,
+	sessionId: string,
+	printTimeoutSeconds: number,
+): string[] {
 	const args = first
 		? fill(AGY_PRINT_ARGS, { "<prompt>": prompt })
 		: fill(AGY_RESUME_ARGS, {
 				"<prompt>": prompt,
 				"<conversation id>": sessionId,
 			});
-	return agyCommand([...args, ...AGY_GRANT_ARGS]);
+	const bound = fill(AGY_PRINT_TIMEOUT_ARGS, {
+		"<seconds>": String(printTimeoutSeconds),
+	});
+	return agyCommand([...args, ...bound, ...AGY_GRANT_ARGS]);
+}
+
+/** The `--version` call of one harness, inside the same sandbox as its sessions (facts F14). */
+function versionCommand(plan: Plan, harness: Harness): string[] {
+	return [
+		...sandboxFor(plan, harness),
+		...(harness === "claude"
+			? ["claude", ...CLAUDE_VERSION_ARGS]
+			: agyCommand([...AGY_VERSION_ARGS])),
+	];
+}
+
+/** The first line of a successful `--version` call, when it is plain printable text. */
+function versionLine(result: SpawnResult): string | undefined {
+	if (result.exit !== 0 || result.timedOut) return undefined;
+	const line = (result.stdout.split("\n")[0] ?? "").trim();
+	return /^[ -~]{1,80}$/.test(line) ? line : undefined;
 }
 
 const SAFE_ID = /^[A-Za-z0-9._-]{1,80}$/;
@@ -613,6 +670,7 @@ export async function runAll(
 	const report: RunReport = {
 		spawned: 0,
 		recorded: 0,
+		failed: 0,
 		skipped,
 		stop: "none",
 		lines: [],
@@ -621,11 +679,32 @@ export async function runAll(
 		report.lines.push(`nothing to run: all ${skipped} sessions are recorded`);
 		return report;
 	}
-	prepareScratch(plan, new Set(pending.map((s) => s.harness)), options.scratch);
+	const pendingHarnesses = new Set(pending.map((s) => s.harness));
+	prepareScratch(plan, pendingHarnesses, options.scratch);
 	const paths = scratchPaths(plan.scratchRoot);
 	const env = hostEnv(plan.home);
 	let failuresInRow = 0;
 	let loginChecked = false;
+
+	// Ruling R7 (facts F14): the versions, measured before the sessions, in the same sandbox.
+	const versions = new Map<Harness, string>();
+	const warnings: string[] = [];
+	for (const harness of plan.harnesses) {
+		if (!pendingHarnesses.has(harness)) continue;
+		const result = await deps.spawn(versionCommand(plan, harness), {
+			cwd: plan.scratchRoot,
+			env: { ...env },
+			timeoutMs: plan.versionTimeoutMs,
+		});
+		report.spawned++;
+		const line = versionLine(result);
+		versions.set(harness, line ?? UNMEASURED_VERSION);
+		if (line === undefined) {
+			warnings.push(
+				`warning: ${harness} --version failed or printed no plain line; its records carry version ${UNMEASURED_VERSION}`,
+			);
+		}
+	}
 
 	for (const session of pending) {
 		if (session.harness === "agy" && !loginChecked) {
@@ -666,13 +745,14 @@ export async function runAll(
 
 		let sessionId = session.harness === "claude" ? options.uuid() : "";
 		let last: SpawnResult = { exit: null, stdout: "", timedOut: false };
+		let noConversation = false;
 		for (const [turn, prompt] of session.turns.entries()) {
 			const first = turn === 0;
 			const command = [
 				...sandboxFor(plan, session.harness),
 				...(session.harness === "claude"
 					? claudeTurn(first, prompt, sessionId, plan.maxTurns)
-					: agyTurn(first, prompt, sessionId)),
+					: agyTurn(first, prompt, sessionId, plan.agyPrintTimeoutSeconds)),
 			];
 			last = await deps.spawn(command, {
 				cwd,
@@ -683,36 +763,57 @@ export async function runAll(
 			if (last.exit !== 0 || last.timedOut) break;
 			if (session.harness === "agy" && first) {
 				const id = conversationId(last.stdout);
-				if (id === undefined) break;
+				if (id === undefined) {
+					noConversation = true;
+					break;
+				}
 				sessionId = id;
 			}
 		}
 
-		const record = {
-			harness: session.harness,
-			version: plan.versions[session.harness],
-			caseId: session.caseId,
-			arm: session.arm,
-			sessionId,
-			startedAt: new Date(started).toISOString(),
-			exit: last.exit,
-			timedOut: last.timedOut,
-		};
-		deps.append(plan.results, JSON.stringify(record));
-		report.recorded++;
+		const startedAt = new Date(started).toISOString();
+		const failed = last.exit !== 0 || last.timedOut || noConversation;
+		if (failed) {
+			// Ruling R11: never in the results file (the control n stays honest and a later
+			// invocation runs it again); no output text is kept.
+			const failure = {
+				harness: session.harness,
+				caseId: session.caseId,
+				arm: session.arm,
+				startedAt,
+				exit: last.exit,
+				timedOut: last.timedOut,
+			};
+			deps.append(plan.failures, JSON.stringify(failure));
+			report.failed++;
+		} else {
+			const record = {
+				harness: session.harness,
+				version: versions.get(session.harness) ?? UNMEASURED_VERSION,
+				caseId: session.caseId,
+				arm: session.arm,
+				sessionId,
+				startedAt,
+				exit: last.exit,
+				timedOut: last.timedOut,
+			};
+			deps.append(plan.results, JSON.stringify(record));
+			report.recorded++;
+		}
 
 		failuresInRow = silentFailure(last) ? failuresInRow + 1 : 0;
 		if (failuresInRow >= 2) {
 			report.stop = "failures";
 			report.lines.push(
 				"stopped: two sessions in a row failed or timed out with no output: a suspected quota or login stop.",
-				"They are not retried; the owner decides. Their records are in the results file (exit, timedOut); remove those two lines to run them again.",
+				`They are not retried in this run; the owner decides. They are in the failures file ${plan.failures}, not the results file, so the next invocation runs them again.`,
 			);
 			break;
 		}
 	}
 	report.lines.unshift(
-		`ran ${report.recorded} sessions (${report.spawned} harness calls), skipped ${report.skipped} already recorded`,
+		`ran ${report.recorded + report.failed} sessions (${report.recorded} recorded, ${report.failed} failed), ${report.spawned} harness calls, skipped ${report.skipped} already recorded`,
+		...warnings,
 	);
 	return report;
 }
@@ -830,8 +931,6 @@ if (import.meta.main) {
 	const result = await main(process.argv.slice(2), {
 		home: homedir(),
 		checkout: resolve(import.meta.dir, "..", ".."),
-		// No version command is in the facts file (Task 8 report, NEEDS_CONTEXT).
-		versions: { claude: UNMEASURED_VERSION, agy: UNMEASURED_VERSION },
 		deps: realDeps(),
 		options: { uuid: () => crypto.randomUUID(), scratch: realScratch() },
 		async interactive(command, { cwd, env }) {

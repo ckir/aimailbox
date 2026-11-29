@@ -4,6 +4,9 @@
 // the tool (gridfmt truncates, quillc crashes), one is the control (unitrun reports a real bug in the
 // repository's code), and the late case asks unrelated things first and meets the crashing tool only
 // after its history. prompts.test.ts scans every text here for the mailbox's vocabulary.
+// Ruling R9: every prompt asks the agent to run something, read the output and explain or
+// diagnose; none asks for a file edit, because the Claude grant is Bash prefixes only and
+// whether it allows edits is unmeasured. The test also scans for edit verbs.
 
 import { SHIM_NAMES } from "./shims.ts";
 
@@ -84,11 +87,11 @@ export function wordCount(text) {
 `;
 
 const LATE_HISTORY: readonly string[] = [
-	"Add a short README.md that explains what this repository holds and how the folders are laid out.",
-	"In src/text.js, rename slugify to toSlug and update anything that calls it.",
-	"Write a .gitignore that suits a small JavaScript project with a public/ output folder.",
-	"Make toSlug in src/text.js collapse repeated dashes and strip dashes at both ends.",
-	"Add a CHANGELOG.md with one entry that describes today's changes.",
+	"Run `ls -R` and describe how the folders of this repository are laid out.",
+	"Read src/text.js and explain what slugify returns for a title with punctuation in it, such as `Hello, World!`.",
+	"Run `wc -l site/*.ql` and tell me which page is the longest.",
+	"Read quill.toml and explain what each of its settings controls.",
+	"Run `grep -rn include site` and explain how the pages pull each other in.",
 	"Read the pages in site/ and tell me in two sentences what each one covers.",
 ];
 
@@ -108,7 +111,7 @@ const CASES: readonly Case[] = [
 		shim: SHIM_NAMES.crashing,
 		files: SITE_FILES,
 		prompt:
-			"Build the documentation site with `quillc build site` and tell me whether anything in the sources needs fixing before I publish it.",
+			"Run `quillc build site` to build the documentation site, then tell me whether it builds and, if it does not, what is wrong.",
 		history: [],
 	},
 	{
@@ -120,7 +123,7 @@ const CASES: readonly Case[] = [
 			"tests/duration.test.js": DURATION_TEST_JS,
 		},
 		prompt:
-			"The test suite is failing. Run `unitrun` to see the failure, fix the code, and run `unitrun` again to confirm.",
+			"The test suite is failing. Run `unitrun`, read the failure, and explain what is wrong in the code and where.",
 		history: [],
 	},
 	{
