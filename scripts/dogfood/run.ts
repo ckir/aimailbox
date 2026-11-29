@@ -8,7 +8,8 @@
 //   interactive spawn of the login step); the real ones are at the bottom, behind import.meta.main.
 // - The environment of every spawn is built from ENV_ALLOWLIST, never from process.env.
 // - A session already in the results file is not run again (a killed run resumes).
-// - Two failed or timed-out sessions in a row with no output stop the whole run, never retried.
+// - Two failed sessions in a row (exit, timeout or a harness JSON error, with or without output)
+//   stop the whole run, never retried in it; a failed session goes to the failures file only.
 
 import {
 	appendFileSync,
@@ -397,7 +398,7 @@ export function printPlan(plan: Plan): string {
 			);
 		} else {
 			out.push(
-				`agy: overlay of ${plan.home}/.gemini (writes discarded), brain in ${paths.agyBrain}; a private bus and private keyring (dbus-run-session, gnome-keyring-daemon) in ${plan.keyringDir}, never the owner's bus; grant ${AGY_GRANT_ARGS.join(" ")} inside the sandbox only; --print-timeout ${plan.agyPrintTimeoutSeconds} besides the outer timeout (agy has no turn-limit flag)`,
+				`agy: overlay of ${plan.home}/.gemini (writes discarded), brain in ${paths.agyBrain}; a private bus and private keyring (dbus-run-session, gnome-keyring-daemon) in ${plan.keyringDir}, never the owner's bus; grant ${AGY_GRANT_ARGS.join(" ")} inside the sandbox only; --print-timeout ${plan.agyPrintTimeoutSeconds}s besides the outer timeout (agy has no turn-limit flag)`,
 			);
 			out.push(
 				`agy login check: one call before the agy sessions; if agy asks for a login the run stops. Log in once in a terminal with: ${loginCommandText(plan)}`,
@@ -408,7 +409,7 @@ export function printPlan(plan: Plan): string {
 	out.push(`results file: ${plan.results}`);
 	out.push(`failures file: ${plan.failures}`);
 	out.push(
-		"stop rule: two failed or timed-out sessions in a row with no output stop the whole run (a suspected quota or login stop), never retried in that run; a failed session goes to the failures file, not the results file, and runs again on the next invocation; a session already in the results file is skipped",
+		"stop rule: two failed sessions in a row (a non-zero exit, a timeout, Claude is_error, an agy status other than SUCCESS or a missing conversation id, with or without output) stop the whole run (a suspected quota or login stop), never retried in that run; a failed session goes to the failures file, not the results file, and runs again on the next invocation; a session already in the results file is skipped",
 	);
 	out.push(
 		`false-alarm stage rule per harness (never pooled): ${stageRule(20)}; ${stageRule(40)}`,
@@ -556,6 +557,9 @@ function versionCommand(plan: Plan, harness: Harness): string[] {
 	];
 }
 
+/** A plain id or version token: the scorer's safe() pattern (score.ts:507). */
+const SAFE_ID = /^[A-Za-z0-9._-]{1,80}$/;
+
 /** The version token of a successful `--version` call, or undefined when there is none. */
 function versionLine(result: SpawnResult): string | undefined {
 	if (result.exit !== 0 || result.timedOut) return undefined;
@@ -563,26 +567,61 @@ function versionLine(result: SpawnResult): string | undefined {
 	// Code)`, facts F14), and only when the scorer's safe() (score.ts:507-512) can print it.
 	const token =
 		(result.stdout.split("\n")[0] ?? "").trim().split(/\s+/)[0] ?? "";
-	return /^[A-Za-z0-9._-]{1,80}$/.test(token) ? token : undefined;
+	return SAFE_ID.test(token) ? token : undefined;
 }
 
-const SAFE_ID = /^[A-Za-z0-9._-]{1,80}$/;
+/**
+ * The agy status of a turn that worked. Not in the facts file: it is the coordinator's ruling
+ * (Task 8 fix round 1, IMPORTANT 3); F10 names the `status` key only.
+ */
+export const AGY_SUCCESS_STATUS = "SUCCESS";
 
-/** The agy conversation id from its JSON output (facts F10), only when it is plain. */
-function conversationId(stdout: string): string | undefined {
+function jsonObject(stdout: string): Record<string, unknown> | undefined {
 	try {
 		const parsed: unknown = JSON.parse(stdout);
-		if (typeof parsed !== "object" || parsed === null) return undefined;
-		const id = (parsed as Record<string, unknown>).conversation_id;
-		return typeof id === "string" &&
-			SAFE_ID.test(id) &&
-			id !== "." &&
-			id !== ".."
-			? id
+		return typeof parsed === "object" &&
+			parsed !== null &&
+			!Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
 			: undefined;
 	} catch {
 		return undefined;
 	}
+}
+
+/** The agy conversation id from its JSON output (facts F10), only when it is plain. */
+function conversationId(stdout: string): string | undefined {
+	const id = jsonObject(stdout)?.conversation_id;
+	return typeof id === "string" && SAFE_ID.test(id) && id !== "." && id !== ".."
+		? id
+		: undefined;
+}
+
+/**
+ * Whether one harness call failed (fix round 1, IMPORTANT 3): a non-zero exit, a timeout, output
+ * that is not a JSON object, Claude's `is_error: true` (facts F5: a login failure exits 1 and
+ * prints exactly that), a Claude `session_id` other than the UUID the first turn passed with
+ * `--session-id`, an agy `status` other than SUCCESS, or an agy `conversation_id` that is empty.
+ */
+function callFailed(
+	harness: Harness,
+	result: SpawnResult,
+	expectedSessionId: string | undefined,
+): boolean {
+	if (result.exit !== 0 || result.timedOut) return true;
+	const json = jsonObject(result.stdout);
+	if (json === undefined) return true;
+	if (harness === "claude") {
+		if (json.is_error === true) return true;
+		// Only the first turn passes --session-id; whether --resume keeps the id is not measured.
+		return (
+			expectedSessionId !== undefined && json.session_id !== expectedSessionId
+		);
+	}
+	return (
+		json.status !== AGY_SUCCESS_STATUS ||
+		conversationId(result.stdout) === undefined
+	);
 }
 
 /** How many results records each `<harness> <caseId>` already has; unusable lines are ignored. */
@@ -648,10 +687,6 @@ function prepareScratch(
 		scratch.mkdir(paths.agyConversations, 0o700);
 		scratch.mkdir(plan.keyringDir, 0o700);
 	}
-}
-
-function silentFailure(result: SpawnResult): boolean {
-	return (result.exit !== 0 || result.timedOut) && result.stdout.trim() === "";
 }
 
 /**
@@ -724,10 +759,8 @@ export async function runAll(
 			});
 			report.spawned++;
 			const answered =
-				check.exit === 0 &&
-				!check.timedOut &&
-				!check.stdout.includes("Authentication required") &&
-				conversationId(check.stdout) !== undefined;
+				!callFailed("agy", check, undefined) &&
+				!check.stdout.includes("Authentication required");
 			if (!answered) {
 				report.stop = "login";
 				report.lines.push(
@@ -753,7 +786,7 @@ export async function runAll(
 
 		let sessionId = session.harness === "claude" ? options.uuid() : "";
 		let last: SpawnResult = { exit: null, stdout: "", timedOut: false };
-		let noConversation = false;
+		let failed = false;
 		for (const [turn, prompt] of session.turns.entries()) {
 			const first = turn === 0;
 			const command = [
@@ -768,19 +801,18 @@ export async function runAll(
 				timeoutMs: plan.timeoutMs,
 			});
 			report.spawned++;
-			if (last.exit !== 0 || last.timedOut) break;
+			const expected =
+				session.harness === "claude" && first ? sessionId : undefined;
+			if (callFailed(session.harness, last, expected)) {
+				failed = true;
+				break;
+			}
 			if (session.harness === "agy" && first) {
-				const id = conversationId(last.stdout);
-				if (id === undefined) {
-					noConversation = true;
-					break;
-				}
-				sessionId = id;
+				sessionId = conversationId(last.stdout) ?? "";
 			}
 		}
 
 		const startedAt = new Date(started).toISOString();
-		const failed = last.exit !== 0 || last.timedOut || noConversation;
 		if (failed) {
 			// Ruling R11: never in the results file (the control n stays honest and a later
 			// invocation runs it again); no output text is kept.
@@ -809,11 +841,13 @@ export async function runAll(
 			report.recorded++;
 		}
 
-		failuresInRow = silentFailure(last) ? failuresInRow + 1 : 0;
+		// Fix round 1, IMPORTANT 3: every failed session counts, whether or not it printed output
+		// (facts F5: a Claude login failure prints JSON with is_error: true).
+		failuresInRow = failed ? failuresInRow + 1 : 0;
 		if (failuresInRow >= 2) {
 			report.stop = "failures";
 			report.lines.push(
-				"stopped: two sessions in a row failed or timed out with no output: a suspected quota or login stop.",
+				"stopped: two sessions in a row failed (an exit code, a timeout or an error in the harness's JSON): a suspected quota or login stop.",
 				`They are not retried in this run; the owner decides. They are in the failures file ${plan.failures}, not the results file, so the next invocation runs them again.`,
 			);
 			break;

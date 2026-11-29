@@ -72,7 +72,7 @@ function ok(call: Call): Reply {
 			exit: 0,
 			stdout: JSON.stringify({
 				conversation_id: `conversation-${conversations}`,
-				status: "done",
+				status: "SUCCESS",
 				response: "ok",
 			}),
 			timedOut: false,
@@ -80,7 +80,33 @@ function ok(call: Call): Reply {
 	}
 	return {
 		exit: 0,
-		stdout: JSON.stringify({ type: "result", is_error: false }),
+		stdout: JSON.stringify({
+			type: "result",
+			is_error: false,
+			session_id: claudeIdOf(call.command),
+		}),
+		timedOut: false,
+	};
+}
+
+/** The session id a Claude call names, through --session-id or --resume. */
+function claudeIdOf(command: string[]): string {
+	for (const flag of ["--session-id", "--resume"]) {
+		const i = command.indexOf(flag);
+		if (i >= 0) return command[i + 1] ?? "";
+	}
+	return "";
+}
+
+/** A Claude reply with the right session id and the given exit and is_error. */
+function claudeReply(call: Call, exit: number, isError: boolean): Reply {
+	return {
+		exit,
+		stdout: JSON.stringify({
+			type: "result",
+			is_error: isError,
+			session_id: claudeIdOf(call.command),
+		}),
 		timedOut: false,
 	};
 }
@@ -382,7 +408,7 @@ describe("printPlan", () => {
 			"total: 140 sessions",
 			"claude --version",
 			"agy --version",
-			"--print-timeout",
+			"--print-timeout 540s ",
 			`failures file: ${FAILURES}`,
 			"bwrap --die-with-parent",
 			"--permission-mode default",
@@ -397,6 +423,17 @@ describe("printPlan", () => {
 			"login check",
 		]) {
 			expect<string>(text).toContain(part);
+		}
+	});
+
+	test("the plan prints --print-timeout with its unit, never a bare number", () => {
+		const text = printPlan(plan());
+		const values = [...text.matchAll(/--print-timeout (\S+)/g)].map(
+			(m) => m[1],
+		);
+		expect<number>(values.length > 0 ? 1 : 0).toBe(1);
+		for (const value of values) {
+			expect<boolean>(/^[0-9]+s$/.test(value ?? "")).toBe(true);
 		}
 	});
 
@@ -962,7 +999,7 @@ describe("runAll, resuming", () => {
 });
 
 describe("runAll, the stop rule", () => {
-	test("two failed sessions in a row with no output stop the whole run, never retried", async () => {
+	test("two failed sessions in a row stop the whole run, never retried", async () => {
 		const w = world((call, n) => (n === 4 || n === 5 ? FAIL : ok(call)));
 		const report = await runAll(plan(), w.deps, w.options);
 		// two version calls, then sessions: three good, the late one fails, the next fails
@@ -1061,17 +1098,128 @@ describe("runAll, the stop rule", () => {
 		expect<number>(failures(w).length).toBe(2);
 	});
 
-	test("failures that printed output do not count toward the stop", async () => {
-		const loud: Reply = {
-			exit: 1,
-			stdout: '{"is_error":true}',
-			timedOut: false,
-		};
-		const w = world((call, n) => (n >= 1 && n <= 3 ? loud : ok(call)));
+	test("failures that printed output count toward the stop too (facts F5)", async () => {
+		const w = world((call, n) =>
+			n === 1 || n === 2 ? claudeReply(call, 1, true) : ok(call),
+		);
+		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<string>(report.stop).toBe("failures");
+		expect<number>(w.calls.length).toBe(1 + 2);
+		expect<number>(records(w).length).toBe(0);
+		expect<number>(failures(w).length).toBe(2);
+	});
+
+	test("claude: exit 0 with is_error true is a failure, in the failures file only", async () => {
+		const w = world((call, n) =>
+			n === 1 ? claudeReply(call, 0, true) : ok(call),
+		);
 		const report = await runAll(plan("--harness", "claude"), w.deps, w.options);
 		expect<string>(report.stop).toBe("none");
-		expect<number>(records(w).length).toBe(67);
-		expect<number>(failures(w).length).toBe(3);
+		expect<number>(records(w).length).toBe(69);
+		expect<unknown>(failures(w).map((r) => [r.caseId, r.exit])).toEqual([
+			["grid-table", 0],
+		]);
+	});
+
+	test("claude: exit 1 with JSON output is a failure", async () => {
+		const w = world((call, n) =>
+			n === 1 ? claudeReply(call, 1, false) : ok(call),
+		);
+		await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<number>(records(w).length).toBe(69);
+		expect<number>(failures(w).length).toBe(1);
+	});
+
+	test("claude: exit 0 with output that is not JSON is a failure", async () => {
+		const w = world((call, n) =>
+			n === 1 ? { exit: 0, stdout: "plain words", timedOut: false } : ok(call),
+		);
+		await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<number>(failures(w).length).toBe(1);
+	});
+
+	test("claude: a session_id that is not the UUID passed with --session-id is a failure", async () => {
+		const w = world((call, n) =>
+			n === 1
+				? {
+						exit: 0,
+						stdout: JSON.stringify({
+							type: "result",
+							is_error: false,
+							session_id: "another-session",
+						}),
+						timedOut: false,
+					}
+				: ok(call),
+		);
+		await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<number>(records(w).length).toBe(69);
+		expect<unknown>(failures(w).map((r) => r.caseId)).toEqual(["grid-table"]);
+	});
+
+	test("claude: is_error true on a later turn of a late session fails the session", async () => {
+		const w = world((call, n) =>
+			n === 5 ? claudeReply(call, 0, true) : ok(call),
+		);
+		await runAll(plan("--harness", "claude"), w.deps, w.options);
+		expect<unknown>(failures(w).map((r) => r.caseId)).toEqual(["quill-late"]);
+		expect<number>(records(w).length).toBe(69);
+	});
+
+	test("agy: a status other than SUCCESS is a failure; two in a row stop the run", async () => {
+		const error = (n: number): Reply => ({
+			exit: 0,
+			stdout: JSON.stringify({
+				conversation_id: `conversation-error-${n}`,
+				status: "ERROR",
+			}),
+			timedOut: false,
+		});
+		const one = world((call, n) => (n === 1 ? error(n) : ok(call)));
+		await runAll(plan("--harness", "agy"), one.deps, one.options);
+		expect<number>(records(one).length).toBe(69);
+		expect<unknown>(failures(one).map((r) => r.caseId)).toEqual(["grid-table"]);
+		const two = world((call, n) => (n === 1 || n === 2 ? error(n) : ok(call)));
+		const report = await runAll(
+			plan("--harness", "agy"),
+			two.deps,
+			two.options,
+		);
+		expect<string>(report.stop).toBe("failures");
+		expect<number>(records(two).length).toBe(0);
+		expect<number>(failures(two).length).toBe(2);
+		expect<number>(two.calls.length).toBe(2 + 2);
+	});
+
+	test("agy: an empty conversation_id is a failure", async () => {
+		const w = world((call, n) =>
+			n === 1
+				? {
+						exit: 0,
+						stdout: JSON.stringify({ conversation_id: "", status: "SUCCESS" }),
+						timedOut: false,
+					}
+				: ok(call),
+		);
+		await runAll(plan("--harness", "agy"), w.deps, w.options);
+		expect<unknown>(failures(w).map((r) => r.caseId)).toEqual(["grid-table"]);
+	});
+
+	test("agy: a login check whose status is not SUCCESS stops the run", async () => {
+		const w = world((call) =>
+			isProbe(call.command)
+				? {
+						exit: 0,
+						stdout: JSON.stringify({
+							conversation_id: "conversation-probe",
+							status: "ERROR",
+						}),
+						timedOut: false,
+					}
+				: ok(call),
+		);
+		const report = await runAll(plan("--harness", "agy"), w.deps, w.options);
+		expect<string>(report.stop).toBe("login");
 	});
 
 	test("agy asking for a login stops before any agy session, naming the login command", async () => {
