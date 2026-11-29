@@ -1189,6 +1189,77 @@ describe("a remove that fails for another reason stops at the item (capstone OQ1
 		},
 	);
 
+	for (const item of ["policy", "store"] as const) {
+		test(`--${item}: a remove that throws NotARegularFile (a non-file swapped in) is refused (not a regular file), exit 1 (capstone round 4)`, async () => {
+			const p = place();
+			await installed(p);
+			await makeStore(p, { pending: 0, local: 0, drafts: 0 });
+			const target = item === "policy" ? p.policy : p.store;
+			const base = seamFor(p);
+			const failing: Seam = {
+				...base,
+				fs: {
+					...base.fs,
+					async remove(file) {
+						if (file === target) throw new NotARegularFile();
+						return base.fs.remove(file);
+					},
+				},
+			};
+			const result = await runUninstall(failing, {
+				...FULL,
+				harness: "none",
+				[item]: true,
+			});
+			const line = lines(result.text).find((l) =>
+				l.startsWith(`${item} ${target}: `),
+			);
+			expect<unknown>(line).toBe(
+				`${item} ${target}: refused (not a regular file)`,
+			);
+			expect<unknown>(result.exit).toBe(1);
+			expect<unknown>(exists(target)).toBe(true);
+		});
+
+		for (const [name, thrown] of [
+			["EROFS", Object.assign(new Error("read-only"), { code: "EROFS" })],
+			["ENOENT", Object.assign(new Error("gone"), { code: "ENOENT" })],
+			["EISDIR", Object.assign(new Error("a directory"), { code: "EISDIR" })],
+			["a plain Error with the old message", new Error("not a regular file")],
+		] as const) {
+			test(`--${item}: a remove that throws ${name} stops at ${item}, exit 3`, async () => {
+				const p = place();
+				await installed(p);
+				await makeStore(p, { pending: 0, local: 0, drafts: 0 });
+				const target = item === "policy" ? p.policy : p.store;
+				const base = seamFor(p);
+				const failing: Seam = {
+					...base,
+					fs: {
+						...base.fs,
+						async remove(file) {
+							if (file === target) throw thrown;
+							return base.fs.remove(file);
+						},
+					},
+				};
+				const result = await runUninstall(failing, {
+					...FULL,
+					harness: "none",
+					[item]: true,
+				});
+				expect<unknown>(lines(result.text).at(-1)).toBe(
+					`stopped at ${item}: the client failed; the items above were done; run it again after fixing the cause`,
+				);
+				expect<unknown>(result.exit).toBe(3);
+				// never the error's text, and never taken for a refusal
+				expect<unknown>(result.text.includes(thrown.message)).toBe(false);
+				expect<unknown>(result.text.includes("refused")).toBe(false);
+				expect<unknown>(exists(target)).toBe(true);
+			});
+		}
+	}
+
 	test("a remove that throws a plain error (not NotARegularFile) stops instead of reporting a refusal", async () => {
 		const p = place();
 		await installed(p);

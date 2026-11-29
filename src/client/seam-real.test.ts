@@ -359,9 +359,17 @@ describe("realFs.kind and realFs.remove", () => {
 		fs.writeFileSync(path.join(base, "target"), "x");
 		fs.symlinkSync(path.join(base, "target"), path.join(base, "link"));
 		fs.mkdirSync(path.join(base, "sub"));
-		for (const name of ["link", "sub"]) {
+		const names = ["link", "sub"];
+		if (hasMkfifo) {
+			expect<unknown>(
+				spawnSync("mkfifo", [path.join(base, "fifo")]).status,
+			).toBe(0);
+			names.push("fifo");
+		}
+		for (const name of names) {
 			const thrown = await realFs.remove(path.join(base, name)).catch((e) => e);
 			expect<unknown>(thrown instanceof NotARegularFile).toBe(true);
+			expect<unknown>(fs.existsSync(path.join(base, name))).toBe(true);
 		}
 		const missing = await realFs
 			.remove(path.join(base, "none"))
