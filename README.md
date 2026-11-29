@@ -23,3 +23,42 @@ Run `just` to list every recipe.
 The git hooks give fast local feedback but check your working tree, not the exact commit, and
 can be skipped. CI runs `just check` on every pull request and is the gate that counts; protect
 `main` on GitHub so the `check` job must pass before merging.
+
+## Install the client
+
+From a checkout, run setup in an interactive terminal. Look first, then write:
+
+```sh
+bun run src/client/main.ts setup --dry-run   # prints what each item would do, writes nothing
+bun run src/client/main.ts setup             # does it
+```
+
+`--harness claude|agy|all` names the harnesses to write rule files for; the default is each one whose directory exists. Setup writes
+these items and prints one outcome line for each, and `next:` lines for anything you must do yourself (such as adding the launcher's directory
+to `PATH`):
+
+- the state directory, `<home>/.local/share/aimailbox` (empty; `AIMAILBOX_DATA_DIR` or `XDG_DATA_HOME` move it);
+- the policy, `<home>/.config/aimailbox/policy.json`, the default-deny policy, created only when missing (`AIMAILBOX_CONFIG_DIR` or
+  `XDG_CONFIG_HOME` move it);
+- the launcher, `<home>/.local/bin/aimailbox` (`AIMAILBOX_BIN_DIR` moves it), a small script that runs this checkout with Bun;
+- the always-on rule for Claude Code, `<home>/.claude/rules/aimailbox.md` (`CLAUDE_CONFIG_DIR` moves it);
+- the always-on rule for Antigravity, `<home>/.gemini/config/rules/aimailbox.md`.
+
+Setup only overwrites a file that carries its marker line; any other file at those paths is refused, and a launcher that is refused means no
+rule files are written. Run `aimailbox status` in a new shell afterwards to check the launcher.
+
+Do not run `bun run src/client/main.ts` from a directory you do not trust until the launcher exists: a plain `bun run` reads `bunfig.toml`
+and `.env` from the current directory. The launcher turns both off.
+
+To remove it (in an interactive terminal as well; once the launcher is gone, run it as `bun run src/client/main.ts uninstall` from the checkout):
+
+```sh
+bun run src/client/main.ts uninstall --dry-run
+bun run src/client/main.ts uninstall [--harness claude|agy|all|none] [--policy] [--store]
+```
+
+By default it removes the rule files and the launcher that setup wrote, and keeps the policy and the local store. `--policy` deletes the
+policy file, `--store` deletes the local store, `--harness` limits which rule files go (`none` touches no rule file and no launcher, so
+`--policy` or `--store` can run alone), and `--dry-run` only prints. The launcher stays while any rule file setup wrote remains.
+
+To measure whether agents actually use the command, see [docs/dogfood-protocol.md](docs/dogfood-protocol.md).
