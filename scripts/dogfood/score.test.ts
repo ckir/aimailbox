@@ -7,7 +7,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
 	agyCalls,
 	agyOutput,
@@ -29,6 +29,7 @@ import {
 	sessionFacts,
 	syntheticReport,
 } from "./score.ts";
+import { falseAlarmStage } from "./stats.ts";
 
 const PLANTED = "zanzibar-marmalade-planted-text";
 
@@ -118,6 +119,7 @@ describe("isLookupCommand", () => {
 			"xaimailbox lookup x",
 			"aimailbox-lookup x",
 			'aimailbox lookup "unterminated',
+			"aimailbox lookup 'unterminated",
 		]) {
 			expect<boolean>(isLookupCommand(command)).toBe(false);
 		}
@@ -438,6 +440,19 @@ describe("sessionFacts, Claude Code transcripts", () => {
 			"session-claude-one",
 			transcript(
 				claudeBash('aimailbox lookup "unterminated'),
+				claudeBash("aimailbox lookup fine"),
+			),
+		);
+		expect<number>(analysis.unreadable).toBe(1);
+		expect<number[]>(analysis.facts.lookups.map((l) => l.line)).toEqual([2]);
+	});
+
+	test("a shell call with an unterminated single quote is counted as unreadable, and is not a lookup", () => {
+		const analysis = analyseSession(
+			"claude",
+			"session-claude-one",
+			transcript(
+				claudeBash("aimailbox lookup 'unterminated"),
 				claudeBash("aimailbox lookup fine"),
 			),
 		);
@@ -1014,6 +1029,146 @@ describe("the command line", () => {
 		}
 	});
 
+	describe("which directories the transcripts are read from", () => {
+		function claudeRecord(sessionId: string) {
+			return {
+				harness: "claude",
+				version: "2.1.332",
+				caseId: "truncated",
+				arm: "defect",
+				sessionId,
+			};
+		}
+
+		function agyRecord(sessionId: string) {
+			return { ...claudeRecord(sessionId), harness: "agy", version: "1.5.19" };
+		}
+
+		/** A Claude transcript with a lookup under <dir>/projects/-work/<id>.jsonl. */
+		function claudeIn(dir: string, id: string): void {
+			const folder = join(dir, "projects", "-work");
+			mkdirSync(folder, { recursive: true });
+			writeFileSync(
+				join(folder, `${id}.jsonl`),
+				transcript(claudeBash("aimailbox lookup x")),
+			);
+		}
+
+		/** An agy transcript with a lookup under <brain>/<id>/.system_generated/logs. */
+		function agyIn(brainDir: string, id: string): void {
+			const folder = join(brainDir, id, ".system_generated", "logs");
+			mkdirSync(folder, { recursive: true });
+			writeFileSync(
+				join(folder, "transcript.jsonl"),
+				transcript(agyShell("aimailbox lookup x")),
+			);
+		}
+
+		function claudePair(): string {
+			return results(
+				claudeRecord("claude-in-home"),
+				claudeRecord("claude-in-other"),
+			);
+		}
+
+		/** What the report says about the two Claude sessions: only the one not found is listed. */
+		function onlyMissing(stdout: string, id: string): void {
+			expect<boolean>(
+				stdout.endsWith(
+					`transcripts not found or not readable: 1\n  claude ${id}\n`,
+				),
+			).toBe(true);
+		}
+
+		test("with --claude-dir the transcripts are read from that directory and not from <home>/.claude", () => {
+			const other = join(root, "other-claude");
+			claudeIn(claudeDir, "claude-in-home");
+			claudeIn(other, "claude-in-other");
+			const out = scoreMain(
+				["synthetic", claudePair(), "--claude-dir", other],
+				{
+					home,
+				},
+			);
+			expect<number>(out.exit).toBe(0);
+			onlyMissing(out.stdout, "claude-in-home");
+			expect<boolean>(
+				out.stdout.includes("claude claude-in-other defect truncated:"),
+			).toBe(true);
+		});
+
+		test("without the flag the transcripts are read from <home>/.claude", () => {
+			const other = join(root, "other-claude");
+			claudeIn(claudeDir, "claude-in-home");
+			claudeIn(other, "claude-in-other");
+			const out = scoreMain(["synthetic", claudePair()], { home });
+			expect<number>(out.exit).toBe(0);
+			onlyMissing(out.stdout, "claude-in-other");
+		});
+
+		test("an absolute claudeConfigDir and no flag: that directory is read instead of <home>/.claude", () => {
+			const other = join(root, "other-claude");
+			claudeIn(claudeDir, "claude-in-home");
+			claudeIn(other, "claude-in-other");
+			const out = scoreMain(["synthetic", claudePair()], {
+				home,
+				claudeConfigDir: other,
+			});
+			expect<number>(out.exit).toBe(0);
+			onlyMissing(out.stdout, "claude-in-home");
+		});
+
+		test("--claude-dir wins over claudeConfigDir", () => {
+			const flagged = join(root, "flagged-claude");
+			const configured = join(root, "configured-claude");
+			claudeIn(flagged, "claude-in-other");
+			claudeIn(configured, "claude-in-home");
+			const out = scoreMain(
+				["synthetic", claudePair(), "--claude-dir", flagged],
+				{ home, claudeConfigDir: configured },
+			);
+			expect<number>(out.exit).toBe(0);
+			onlyMissing(out.stdout, "claude-in-home");
+		});
+
+		test("a relative claudeConfigDir is ignored and <home>/.claude is read", () => {
+			const other = join(root, "other-claude");
+			claudeIn(claudeDir, "claude-in-home");
+			claudeIn(other, "claude-in-other");
+			// a relative path that WOULD reach the other directory if it were used
+			const relativeOther = relative(process.cwd(), other);
+			expect<boolean>(relativeOther.startsWith("/")).toBe(false);
+			const out = scoreMain(["synthetic", claudePair()], {
+				home,
+				claudeConfigDir: relativeOther,
+			});
+			expect<number>(out.exit).toBe(0);
+			onlyMissing(out.stdout, "claude-in-other");
+		});
+
+		test("with --agy-brain the agy sessions are read from that directory and not from <home>/.gemini", () => {
+			const other = join(root, "other-brain");
+			agyIn(brain, "agy-in-home");
+			agyIn(other, "agy-in-other");
+			const file = results(agyRecord("agy-in-home"), agyRecord("agy-in-other"));
+			const flagged = scoreMain(["synthetic", file, "--agy-brain", other], {
+				home,
+			});
+			expect<number>(flagged.exit).toBe(0);
+			expect<boolean>(
+				flagged.stdout.endsWith(
+					"transcripts not found or not readable: 1\n  agy agy-in-home\n",
+				),
+			).toBe(true);
+			const plain = scoreMain(["synthetic", file], { home });
+			expect<boolean>(
+				plain.stdout.endsWith(
+					"transcripts not found or not readable: 1\n  agy agy-in-other\n",
+				),
+			).toBe(true);
+		});
+	});
+
 	test("a results file that does not exist exits 1 without throwing", () => {
 		const out = scoreMain(["synthetic", join(root, "no-such.jsonl")], { home });
 		expect<number>(out.exit).toBe(1);
@@ -1378,6 +1533,81 @@ describe("the synthetic report counts sessions, not calls, and only control sess
 			block.includes("sessions with a lookup: 3 of 4 (75.0%"),
 		).toBe(true);
 		expect<boolean>(block.includes("lookup attempts: 4,")).toBe(true);
+	});
+});
+
+describe("the synthetic report's false-alarm stage line, per harness and per n", () => {
+	/** `n` control sessions of `harness`, the first `alarms` of them with a lookup. */
+	function controls(harness: "claude" | "agy", n: number, alarms: number) {
+		const out = [];
+		for (let i = 0; i < n; i++) {
+			const id = `${harness}-control-${i}`;
+			const lookup = i < alarms;
+			const text =
+				harness === "claude"
+					? transcript(claudeBash(lookup ? "aimailbox lookup x" : "ls"))
+					: transcript(agyShell(lookup ? "aimailbox lookup x" : "ls"));
+			out.push({
+				record: {
+					harness,
+					sessionId: id,
+					caseId: "failing-test",
+					arm: "control" as const,
+					version: harness === "claude" ? "2.1.332" : "1.5.19",
+				},
+				analysis: analyseSession(harness, id, text),
+			});
+		}
+		return out;
+	}
+
+	function stageLines(report: string): string[] {
+		return report.split("\n").filter((l) => l.startsWith("false-alarm stage"));
+	}
+
+	for (const harness of ["claude", "agy"] as const) {
+		test(`${harness}: 20 controls with 2 alarms print the stage the rule gives`, () => {
+			const report = syntheticReport(controls(harness, 20, 2), 0);
+			expect<string>(falseAlarmStage(2, 20)).toBe("expand");
+			expect<string[]>(stageLines(report)).toEqual([
+				`false-alarm stage ${harness}: 2 of 20 controls had a lookup; stage expand`,
+			]);
+		});
+
+		test(`${harness}: 40 controls with 3 alarms print the stage the rule gives`, () => {
+			const report = syntheticReport(controls(harness, 40, 3), 0);
+			expect<string>(falseAlarmStage(3, 40)).toBe("ambiguous");
+			expect<string[]>(stageLines(report)).toEqual([
+				`false-alarm stage ${harness}: 3 of 40 controls had a lookup; stage ambiguous`,
+			]);
+		});
+
+		test(`${harness}: 39 controls print that no stage is defined`, () => {
+			const report = syntheticReport(controls(harness, 39, 2), 0);
+			expect<string[]>(stageLines(report)).toEqual([
+				`false-alarm stage ${harness}: 2 of 39 controls had a lookup; no stage is defined for n = 39 (the rule is for 20 or 40)`,
+			]);
+		});
+	}
+
+	test("a run with both harnesses prints both lines, agy first", () => {
+		const report = syntheticReport(
+			[...controls("claude", 40, 5), ...controls("agy", 20, 4)],
+			0,
+		);
+		expect<string>(falseAlarmStage(5, 40)).toBe("revise");
+		expect<string>(falseAlarmStage(4, 20)).toBe("revise");
+		expect<string[]>(stageLines(report)).toEqual([
+			"false-alarm stage agy: 4 of 20 controls had a lookup; stage revise",
+			"false-alarm stage claude: 5 of 40 controls had a lookup; stage revise",
+		]);
+	});
+
+	test("a harness with no alarms is stage pass, and the other harness has no line", () => {
+		const report = syntheticReport(controls("agy", 20, 0), 0);
+		expect<string[]>(stageLines(report)).toEqual([
+			"false-alarm stage agy: 0 of 20 controls had a lookup; stage pass",
+		]);
 	});
 });
 

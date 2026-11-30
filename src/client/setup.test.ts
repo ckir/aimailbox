@@ -780,6 +780,56 @@ describe("a dry run", () => {
 		expect<unknown>(result.exit).toBe(0);
 		expect<unknown>(snapshot(p.home)).toEqual(before);
 	});
+	test("a stale own launcher: the dry run says would update and would create the rules, the real run agrees with it on every line but the verb", async () => {
+		const p = place();
+		bothHarnesses(p);
+		await runSetup(seamFor(p), { dryRun: false });
+		// the rule files are gone and the recorded entry path has moved: the own launcher is stale
+		fs.rmSync(p.claudeRule);
+		fs.rmSync(p.agyRule);
+		const moved = { entryPath: `${p.dir}/other/src/client/main.ts` };
+		age(p.home);
+		const before = snapshot(p.home);
+		const dry = await runSetup(
+			seamFor(p, { interactive: false, runtime: moved }),
+			{
+				dryRun: true,
+			},
+		);
+		expect<unknown>(lines(dry.text)).toEqual([
+			`state directory ${p.data}: unchanged`,
+			`policy ${p.policy}: unchanged`,
+			`launcher ${p.launcher}: would update`,
+			`rule (claude) ${p.claudeRule}: would create`,
+			`rule (agy) ${p.agyRule}: would create`,
+		]);
+		expect<unknown>(dry.text.includes("refused")).toBe(false);
+		expect<unknown>(dry.exit).toBe(0);
+		expect<unknown>(snapshot(p.home)).toEqual(before);
+		const real = await runSetup(seamFor(p, { runtime: moved }), {
+			dryRun: false,
+		});
+		expect<unknown>(lines(real.text)).toEqual([
+			`state directory ${p.data}: unchanged`,
+			`policy ${p.policy}: unchanged`,
+			`launcher ${p.launcher}: updated`,
+			`rule (claude) ${p.claudeRule}: created`,
+			`rule (agy) ${p.agyRule}: created`,
+			STATUS_NEXT,
+		]);
+		expect<unknown>(real.exit).toBe(0);
+		const plain = lines(real.text)
+			.filter((line) => line !== STATUS_NEXT)
+			.map((line) =>
+				line
+					.replace(": created", ": would create")
+					.replace(": updated", ": would update"),
+			);
+		expect<unknown>(plain).toEqual(lines(dry.text));
+		expect<unknown>(fs.readFileSync(p.claudeRule, "utf8")).toBe(
+			claudeRuleText(),
+		);
+	});
 });
 
 describe("the terminal and the home", () => {
@@ -984,6 +1034,36 @@ describe("a seam that fails halfway", () => {
 				".local/share/aimailbox",
 			].sort(),
 		);
+	});
+	test("a mkdirp that throws for the state directory stops at the state directory with no other line, exit 3", async () => {
+		const p = place();
+		bothHarnesses(p);
+		const before = tree(p.home);
+		const base = seamFor(p);
+		const failing: Seam = {
+			...base,
+			fs: {
+				...base.fs,
+				async mkdirp(dir, dirMode) {
+					if (dir === p.data) {
+						throw Object.assign(new Error("EACCES: permission denied"), {
+							code: "EACCES",
+						});
+					}
+					return base.fs.mkdirp(dir, dirMode);
+				},
+			},
+		};
+		const result = await runSetup(failing, { dryRun: false });
+		expect<unknown>(lines(result.text)).toEqual([stoppedAt("state directory")]);
+		expect<unknown>(result.exit).toBe(3);
+		expect<unknown>(result.text.includes("EACCES")).toBe(false);
+		// no policy, launcher or rule was written or even attempted
+		expect<unknown>(exists(p.policy)).toBe(false);
+		expect<unknown>(exists(p.launcher)).toBe(false);
+		expect<unknown>(exists(p.claudeRule)).toBe(false);
+		expect<unknown>(exists(p.agyRule)).toBe(false);
+		expect<unknown>(tree(p.home)).toEqual(before);
 	});
 });
 

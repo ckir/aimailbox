@@ -23,6 +23,21 @@ describe("wilson", () => {
 		expect<boolean>(low > 0 && high < 1 && low < 0.5 && high > 0.5).toBe(true);
 	});
 
+	test("reference values for 0 < p < 1 at z = 1.96 (the variance term)", () => {
+		// Wilson score interval, computed by hand from
+		// (p + z^2/2n -+ z * sqrt(p(1-p)/n + z^2/4n^2)) / (1 + z^2/n), z = 1.96.
+		const cases: ReadonlyArray<readonly [number, number, number, number]> = [
+			[10, 20, 0.299295, 0.700705],
+			[1, 20, 0.008881, 0.236136],
+			[14, 20, 0.481023, 0.854525],
+		];
+		for (const [successes, n, low, high] of cases) {
+			const got = wilson(successes, n);
+			expect<number>(got.low).toBeCloseTo(low, 3);
+			expect<number>(got.high).toBeCloseTo(high, 3);
+		}
+	});
+
 	test("n of 0 throws RangeError", () => {
 		expect(() => wilson(0, 0)).toThrow(RangeError);
 	});

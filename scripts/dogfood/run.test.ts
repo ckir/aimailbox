@@ -8,6 +8,7 @@ import {
 } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -29,6 +30,8 @@ import {
 import { cases } from "./prompts.ts";
 import {
 	ENV_ALLOWLIST,
+	findHostTool,
+	hostEnv,
 	installSignalKills,
 	interactiveInGroup,
 	LOGIN_PROMPT,
@@ -1220,6 +1223,108 @@ describe("runAll, resuming", () => {
 	});
 });
 
+describe("runAll, one harness done and the other pending", () => {
+	const HOME = CONTEXT.home;
+	const RULES = {
+		claude: `${HOME}/.claude/rules/aimailbox.md`,
+		agy: `${HOME}/.gemini/config/rules/aimailbox.md`,
+	} as const;
+	/** Where each harness keeps its scratch state under the scratch root. */
+	const STATE = { claude: `${ROOT}/claude`, agy: `${ROOT}/agy-` } as const;
+
+	/** A results file that already holds every session of `done`. */
+	function doneFiles(done: "claude" | "agy"): Map<string, string[]> {
+		return new Map([
+			[
+				RESULTS,
+				plan()
+					.sessions.filter((s) => s.harness === done)
+					.map((s, n) => record(s.harness, s.caseId, s.arm, n)),
+			],
+		]);
+	}
+
+	for (const [done, pending] of [
+		["claude", "agy"],
+		["agy", "claude"],
+	] as const) {
+		test(`${done} done, ${pending} pending: only ${pending} sessions start, and nothing is prepared or called for ${done}`, async () => {
+			const w = world(ok, doneFiles(done));
+			const report = await runAll(plan(), w.deps, w.options);
+			expect<string>(report.stop).toBe("none");
+			expect<number>(report.skipped).toBe(70);
+			expect<number>(report.recorded).toBe(70);
+			const fresh = records(w).filter(
+				(r) => r.sessionId?.toString().startsWith("old-") !== true,
+			);
+			expect<unknown>([...new Set(fresh.map((r) => r.harness))]).toEqual([
+				pending,
+			]);
+			expect<number>(firstTurns(w.calls).length).toBe(70);
+			// no version call, no preflight status call, no session for the done harness
+			for (const call of w.calls) {
+				expect<boolean>(call.command.includes(`${HOME}/.gemini`)).toBe(
+					pending === "agy",
+				);
+			}
+			expect<number>(w.calls.filter((c) => isVersion(c.command)).length).toBe(
+				1,
+			);
+			expect<number>(w.calls.filter((c) => isStatus(c.command)).length).toBe(1);
+			// no version, preflight or session work directory is even prepared for the done harness
+			// (a refused start makes no call, so the calls alone cannot show it)
+			for (const kind of ["version", "preflight"]) {
+				expect<unknown>(
+					w.scratch.filter((e) => e.includes(`/work/${kind}-${done}-`)),
+				).toEqual([]);
+				expect<boolean>(
+					w.scratch.some((e) => e.includes(`/work/${kind}-${pending}-`)),
+				).toBe(true);
+			}
+			expect<unknown>(
+				w.scratch.filter((e) => e.includes(`/work/${done}-`)),
+			).toEqual([]);
+			expect<boolean>(
+				report.lines.join("\n").includes(`${done} --version`),
+			).toBe(false);
+			// no scratch state for the done harness
+			expect<unknown>(w.scratch.filter((e) => e.includes(STATE[done]))).toEqual(
+				[],
+			);
+			expect<boolean>(w.scratch.some((e) => e.includes(STATE[pending]))).toBe(
+				true,
+			);
+		});
+
+		test(`${done} done: a missing or stale ${done} rule file is not a refusal`, async () => {
+			for (const text of [
+				undefined,
+				"# my own rule\n",
+				`${RULE_MARKER}\nan older rule text\n`,
+			]) {
+				const h = host();
+				h.ruleFiles.set(RULES[done], text);
+				const w = world(ok, doneFiles(done), h);
+				const report = await runAll(plan(), w.deps, w.options);
+				expect<string>(report.stop).toBe("none");
+				expect<number>(report.recorded).toBe(70);
+				expect<number>(firstTurns(w.calls).length).toBe(70);
+			}
+		});
+
+		test(`${done} done: the same missing ${pending} rule file, whose harness is pending, does refuse`, async () => {
+			const h = host();
+			h.ruleFiles.set(RULES[pending], undefined);
+			const w = world(ok, doneFiles(done), h);
+			const report = await runAll(plan(), w.deps, w.options);
+			expect<string>(report.stop).toBe("preflight");
+			expect<string>(report.lines.join("\n")).toContain(RULES[pending]);
+			expect<number>(report.recorded).toBe(0);
+			expect<number>(firstTurns(w.calls).length).toBe(0);
+		});
+	}
+});
+
 describe("runAll, the stop rule", () => {
 	test("two failed sessions in a row stop the whole run, never retried", async () => {
 		const w = world((call, n) => (n === 4 || n === 5 ? FAIL : ok(call)));
@@ -1428,6 +1533,48 @@ describe("runAll, the stop rule", () => {
 		await runAll(plan("--harness", "agy"), w.deps, w.options);
 		expect<unknown>(failures(w).map((r) => r.caseId)).toEqual(["grid-table"]);
 	});
+
+	/** An agy reply whose first session call prints this conversation_id. */
+	function agyIdReply(id: string): (call: Call, n: number) => Reply {
+		return (call, n) =>
+			n === 1
+				? {
+						exit: 0,
+						stdout: JSON.stringify({ conversation_id: id, status: "SUCCESS" }),
+						timedOut: false,
+					}
+				: ok(call);
+	}
+
+	for (const [name, id] of [
+		["a single dot", "."],
+		["two dots", ".."],
+		["a path with a slash", "../x"],
+		["a space", "a b"],
+		["81 allowed characters", "a".repeat(81)],
+	] as const) {
+		test(`agy: a conversation_id of ${name} is a failure`, async () => {
+			const w = world(agyIdReply(id));
+			await runAll(plan("--harness", "agy"), w.deps, w.options);
+			expect<unknown>(failures(w).map((r) => r.caseId)).toEqual(["grid-table"]);
+			expect<number>(records(w).length).toBe(69);
+		});
+	}
+
+	for (const [name, id] of [
+		["dots, a dash, an underscore and digits inside", "ok-id_1.2"],
+		["exactly 80 allowed characters", "aZ0._-".repeat(13).concat("ab")],
+	] as const) {
+		test(`agy: a conversation_id of ${name} is accepted and recorded as the session id`, async () => {
+			expect<boolean>(id.length >= 9 && id.length <= 80).toBe(true);
+			const w = world(agyIdReply(id));
+			await runAll(plan("--harness", "agy"), w.deps, w.options);
+			expect<number>(failures(w).length).toBe(0);
+			expect<number>(records(w).length).toBe(70);
+			const first = records(w).find((r) => r.caseId === "grid-table");
+			expect<unknown>(first?.sessionId).toBe(id);
+		});
+	}
 
 	test("agy: a login check whose status is not SUCCESS stops the run", async () => {
 		const w = world((call) =>
@@ -3209,6 +3356,41 @@ describe("the login step shows what the agy overlay exposes before it starts agy
 			expect<string>(out.stdout).toContain("token");
 			expect<boolean>(out.stdout.includes(words)).toBe(false);
 		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("findHostTool", () => {
+	test("a name present nowhere is undefined", () => {
+		expect<string | undefined>(findHostTool("aimailbox-no-such-tool-xyz")).toBe(
+			undefined,
+		);
+	});
+
+	test("sh is found in a directory of the host-side PATH", () => {
+		const found = findHostTool("sh");
+		expect<boolean>(found?.endsWith("/sh") ?? false).toBe(true);
+		const dirs = hostEnv("/").PATH?.split(":") ?? [];
+		expect<boolean>(dirs.includes(dirname(found ?? "/nowhere/sh"))).toBe(true);
+	});
+
+	test("a tool only in a directory of process.env.PATH is not found: the lookup uses the host-side PATH", () => {
+		const base = mkdtempSync(join(tmpdir(), "dogfood-hosttool-"));
+		const saved = process.env.PATH;
+		try {
+			const dir = realpathSync(base);
+			const name = "aimailbox-only-in-process-path";
+			writeFileSync(join(dir, name), "#!/bin/sh\n");
+			chmodSync(join(dir, name), 0o755);
+			expect<boolean>((hostEnv("/").PATH?.split(":") ?? []).includes(dir)).toBe(
+				false,
+			);
+			process.env.PATH = `${dir}:${saved ?? ""}`;
+			expect<string | undefined>(findHostTool(name)).toBe(undefined);
+		} finally {
+			if (saved === undefined) delete process.env.PATH;
+			else process.env.PATH = saved;
 			rmSync(base, { recursive: true, force: true });
 		}
 	});

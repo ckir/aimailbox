@@ -1260,6 +1260,83 @@ describe("a remove that fails for another reason stops at the item (capstone OQ1
 		}
 	}
 
+	test("the launcher remove throws (EACCES): both rule files are removed first, then stopped at launcher, exit 3, the launcher stays and policy and store are not touched", async () => {
+		const p = place();
+		await installed(p);
+		await makeStore(p, { pending: 1, local: 0, drafts: 0 });
+		const base = seamFor(p);
+		const thrown = Object.assign(new Error("EACCES: permission denied"), {
+			code: "EACCES",
+		});
+		const failing: Seam = {
+			...base,
+			fs: {
+				...base.fs,
+				async remove(file) {
+					if (file === p.launcher) throw thrown;
+					return base.fs.remove(file);
+				},
+			},
+		};
+		const result = await runUninstall(failing, {
+			...FULL,
+			policy: true,
+			store: true,
+		});
+		expect<unknown>(lines(result.text)).toEqual([
+			`rule (claude) ${p.claudeRule}: removed`,
+			`rule (agy) ${p.agyRule}: removed`,
+			"stopped at launcher: the client failed; the items above were done; run it again after fixing the cause",
+		]);
+		expect<unknown>(result.exit).toBe(3);
+		expect<unknown>(result.text.includes("EACCES")).toBe(false);
+		expect<unknown>(result.text.includes("refused")).toBe(false);
+		expect<unknown>(exists(p.claudeRule)).toBe(false);
+		expect<unknown>(exists(p.agyRule)).toBe(false);
+		expect<unknown>(exists(p.launcher)).toBe(true);
+		expect<unknown>(exists(p.policy)).toBe(true);
+		expect<unknown>(exists(p.store)).toBe(true);
+	});
+
+	test("--store: the store is removed, then the journal remove throws (EISDIR): stopped at store journal, exit 3", async () => {
+		const p = place();
+		await installed(p);
+		await makeStore(p, { pending: 1, local: 0, drafts: 0 });
+		fs.writeFileSync(p.journal, "");
+		const base = seamFor(p);
+		const thrown = Object.assign(new Error("EISDIR: a directory"), {
+			code: "EISDIR",
+		});
+		const failing: Seam = {
+			...base,
+			fs: {
+				...base.fs,
+				async remove(file) {
+					if (file === p.journal) throw thrown;
+					return base.fs.remove(file);
+				},
+			},
+		};
+		const result = await runUninstall(failing, {
+			...FULL,
+			harness: "none",
+			store: true,
+		});
+		expect<unknown>(lines(result.text)).toEqual([
+			`launcher ${p.launcher}: kept (--harness none)`,
+			`policy ${p.policy}: kept`,
+			`store ${p.store}: removed (held 1 note and 0 drafts)`,
+			"stopped at store journal: the client failed; the items above were done; run it again after fixing the cause",
+		]);
+		expect<unknown>(result.exit).toBe(3);
+		expect<unknown>(result.text.includes("EISDIR")).toBe(false);
+		expect<unknown>(result.text.includes("refused")).toBe(false);
+		expect<unknown>(exists(p.store)).toBe(false);
+		expect<unknown>(exists(p.journal)).toBe(true);
+		expect<unknown>(exists(p.policy)).toBe(true);
+		expect<unknown>(exists(p.launcher)).toBe(true);
+	});
+
 	test("a remove that throws a plain error (not NotARegularFile) stops instead of reporting a refusal", async () => {
 		const p = place();
 		await installed(p);
