@@ -1068,7 +1068,7 @@ describe("allowDirectory", () => {
 		expect<unknown>(r.text).toBe(
 			`rule added: ${shown} allow\neffective mode for ${shown}: allow`,
 		);
-		expect<unknown>(r.text.includes(String.fromCharCode(10) + "name")).toBe(
+		expect<unknown>(r.text.includes(`${String.fromCharCode(10)}name`)).toBe(
 			false,
 		);
 	});
@@ -1083,7 +1083,7 @@ describe("allowDirectory", () => {
 		writeFile(`${odd}/policy.json`, "nope");
 		const r = await allowDirectory(seam, dir);
 		expect<unknown>(r.exit).toBe(1);
-		expect<unknown>(r.text.includes(String.fromCharCode(10) + "x")).toBe(false);
+		expect<unknown>(r.text.includes(`${String.fromCharCode(10)}x`)).toBe(false);
 	});
 });
 
