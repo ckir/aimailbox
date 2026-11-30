@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { makeReadStdin, realFs, realGit } from "./seam-real.ts";
+import { NotARegularFile } from "./seam.ts";
+import { makeReadStdin, realFs, realGit, realSeam } from "./seam-real.ts";
 
 let root = "";
 beforeAll(() => {
@@ -249,6 +250,169 @@ describe("realFs.entryExists", () => {
 		await expect(
 			realFs.entryExists(`${root}/bad${String.fromCharCode(0)}name`),
 		).rejects.toThrow();
+	});
+});
+
+describe("realFs.kind and realFs.remove", () => {
+	const dir = (): string => fs.mkdtempSync(path.join(root, "kind-"));
+	const probe = path.join(os.tmpdir(), `aimb-kind-probe-${process.pid}`);
+	const hasMkfifo = spawnSync("mkfifo", [probe]).status === 0;
+	fs.rmSync(probe, { force: true });
+	if (!hasMkfifo)
+		console.log(
+			"SKIPPED: the FIFO kind and remove tests, because mkfifo is not available",
+		);
+
+	test("kind is missing for a missing path and for a path below a regular file", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "file"), "");
+		expect<unknown>(await realFs.kind(path.join(base, "none"))).toBe("missing");
+		expect<unknown>(await realFs.kind(path.join(base, "file", "below"))).toBe(
+			"missing",
+		);
+	});
+
+	test("kind is file for a regular file and directory for a directory", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "file"), "x");
+		fs.mkdirSync(path.join(base, "sub"));
+		expect<unknown>(await realFs.kind(path.join(base, "file"))).toBe("file");
+		expect<unknown>(await realFs.kind(path.join(base, "sub"))).toBe(
+			"directory",
+		);
+	});
+
+	test("kind is symlink for a live link to a file, a live link to a directory and a dangling link", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "file"), "x");
+		fs.mkdirSync(path.join(base, "sub"));
+		fs.symlinkSync(path.join(base, "file"), path.join(base, "link-file"));
+		fs.symlinkSync(path.join(base, "sub"), path.join(base, "link-dir"));
+		fs.symlinkSync(path.join(base, "nothing"), path.join(base, "dangling"));
+		for (const name of ["link-file", "link-dir", "dangling"]) {
+			expect<unknown>(await realFs.kind(path.join(base, name))).toBe("symlink");
+		}
+	});
+
+	(hasMkfifo ? test : test.skip)("kind is other for a FIFO", async () => {
+		const base = dir();
+		const fifo = path.join(base, "fifo");
+		expect<unknown>(spawnSync("mkfifo", [fifo]).status).toBe(0);
+		expect<unknown>(await realFs.kind(fifo)).toBe("other");
+	});
+
+	test("kind throws for an error other than a missing entry", async () => {
+		await expect(
+			realFs.kind(`${root}/bad${String.fromCharCode(0)}name`),
+		).rejects.toThrow();
+	});
+
+	test("remove deletes a regular file and leaves its sibling", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "gone"), "x");
+		fs.writeFileSync(path.join(base, "kept"), "y");
+		await realFs.remove(path.join(base, "gone"));
+		expect<unknown>(await realFs.kind(path.join(base, "gone"))).toBe("missing");
+		expect<unknown>(await realFs.kind(path.join(base, "kept"))).toBe("file");
+	});
+
+	test("remove of a symbolic link throws and leaves the link and its target", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "target"), "x");
+		fs.symlinkSync(path.join(base, "target"), path.join(base, "link"));
+		await expect(realFs.remove(path.join(base, "link"))).rejects.toThrow(
+			"not a regular file",
+		);
+		expect<unknown>(await realFs.kind(path.join(base, "link"))).toBe("symlink");
+		expect<unknown>(await realFs.kind(path.join(base, "target"))).toBe("file");
+	});
+
+	test("remove of a directory throws and leaves it", async () => {
+		const base = dir();
+		fs.mkdirSync(path.join(base, "sub"));
+		await expect(realFs.remove(path.join(base, "sub"))).rejects.toThrow(
+			"not a regular file",
+		);
+		expect<unknown>(await realFs.kind(path.join(base, "sub"))).toBe(
+			"directory",
+		);
+	});
+
+	(hasMkfifo ? test : test.skip)(
+		"remove of a FIFO throws and leaves it",
+		async () => {
+			const base = dir();
+			const fifo = path.join(base, "fifo");
+			expect<unknown>(spawnSync("mkfifo", [fifo]).status).toBe(0);
+			await expect(realFs.remove(fifo)).rejects.toThrow("not a regular file");
+			expect<unknown>(await realFs.kind(fifo)).toBe("other");
+		},
+	);
+
+	test("remove of a missing path throws", async () => {
+		const base = dir();
+		await expect(realFs.remove(path.join(base, "none"))).rejects.toThrow();
+	});
+
+	test("remove throws NotARegularFile for a link, a directory and a FIFO, and nothing else (capstone OQ1)", async () => {
+		const base = dir();
+		fs.writeFileSync(path.join(base, "target"), "x");
+		fs.symlinkSync(path.join(base, "target"), path.join(base, "link"));
+		fs.mkdirSync(path.join(base, "sub"));
+		const names = ["link", "sub"];
+		if (hasMkfifo) {
+			expect<unknown>(
+				spawnSync("mkfifo", [path.join(base, "fifo")]).status,
+			).toBe(0);
+			names.push("fifo");
+		}
+		for (const name of names) {
+			const thrown = await realFs.remove(path.join(base, name)).catch((e) => e);
+			expect<unknown>(thrown instanceof NotARegularFile).toBe(true);
+			expect<unknown>(fs.existsSync(path.join(base, name))).toBe(true);
+		}
+		const missing = await realFs
+			.remove(path.join(base, "none"))
+			.catch((e) => e);
+		expect<unknown>(missing instanceof Error).toBe(true);
+		expect<unknown>(missing instanceof NotARegularFile).toBe(false);
+	});
+
+	const isRoot = process.getuid?.() === 0;
+	if (isRoot) {
+		console.log(
+			"SKIPPED: the unwritable-directory remove test, because root can write a mode 0500 directory",
+		);
+	}
+	test.skipIf(isRoot)(
+		"remove in an unwritable directory (mode 0500) throws an error that is not NotARegularFile, and the file stays",
+		async () => {
+			const base = dir();
+			const locked = path.join(base, "locked");
+			fs.mkdirSync(locked);
+			fs.writeFileSync(path.join(locked, "file"), "x");
+			fs.chmodSync(locked, 0o500);
+			try {
+				const thrown = await realFs
+					.remove(path.join(locked, "file"))
+					.catch((e) => e);
+				expect<unknown>(thrown instanceof Error).toBe(true);
+				expect<unknown>(thrown instanceof NotARegularFile).toBe(false);
+				expect<unknown>(fs.existsSync(path.join(locked, "file"))).toBe(true);
+			} finally {
+				fs.chmodSync(locked, 0o700);
+			}
+		},
+	);
+});
+
+describe("realSeam.runtime", () => {
+	test("names this process's bun, the client entry point and the bun version", () => {
+		expect<unknown>(realSeam().runtime()).toEqual({
+			bunPath: process.execPath,
+			entryPath: path.join(import.meta.dir, "main.ts"),
+			bunVersion: Bun.version,
+		});
 	});
 });
 

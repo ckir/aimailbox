@@ -78,4 +78,18 @@ describe("testSeam", () => {
 		expect<unknown>(await seam.readStdin(10)).toEqual({ text: "hello" });
 		expect<unknown>(await seam.readStdin(4)).toBe("too-long");
 	});
+
+	test("runtime() is a fixed bun and checkout unless the options name another", () => {
+		expect<unknown>(testSeam("/t").runtime()).toEqual({
+			bunPath: "/opt/bun/bin/bun",
+			entryPath: "/t/checkout/src/client/main.ts",
+			bunVersion: "1.4.4",
+		});
+		const runtime = {
+			bunPath: "/x/bun",
+			entryPath: "/y/main.ts",
+			bunVersion: "9.9.9",
+		};
+		expect<unknown>(testSeam("/t", { runtime }).runtime()).toEqual(runtime);
+	});
 });

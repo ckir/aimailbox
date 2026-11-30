@@ -272,6 +272,66 @@ export async function openStore(
 	}
 }
 
+export type StoreCounts = {
+	pending: number;
+	localOnly: number;
+	drafts: number;
+};
+
+function countRows(db: Database): StoreCounts {
+	const count = (sql: string, ...params: string[]): number => {
+		const row = db.prepare(sql).get(...params) as { n: number };
+		return row.n;
+	};
+	return {
+		pending: count(
+			"SELECT COUNT(*) AS n FROM notes WHERE status = ?",
+			"pending",
+		),
+		localOnly: count(
+			"SELECT COUNT(*) AS n FROM notes WHERE status = ?",
+			"local-only",
+		),
+		drafts: count("SELECT COUNT(*) AS n FROM drafts"),
+	};
+}
+
+/**
+ * What the store file at `path` holds, read without changing it: the file is opened
+ * read-only, no PRAGMA is written, no schema is created, and no old draft is pruned, so the
+ * counts are what the file holds now. A 0-byte file or an empty database (user_version 0 and
+ * nothing in sqlite_master) holds nothing; a version above 1 is `newer-format`; a missing file,
+ * a file that is not a database, a user_version 0 database that holds anything (someone else's,
+ * capstone BS-3) and a database without the client's tables are `unreadable`. Never creates a
+ * file.
+ */
+export function countStore(
+	path: string,
+): Result<StoreCounts, "newer-format" | "unreadable"> {
+	let db: Database | undefined;
+	try {
+		db = new Database(path, { readonly: true });
+		const version = userVersion(db);
+		if (version > 1) return { ok: false, error: "newer-format" };
+		if (version === 0) {
+			const row = db.query("SELECT COUNT(*) AS n FROM sqlite_master").get() as {
+				n: number;
+			} | null;
+			if ((row?.n ?? 0) !== 0) return { ok: false, error: "unreadable" };
+			return { ok: true, value: { pending: 0, localOnly: 0, drafts: 0 } };
+		}
+		return { ok: true, value: countRows(db) };
+	} catch {
+		return { ok: false, error: "unreadable" };
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// nothing to release
+		}
+	}
+}
+
 function userVersion(db: Database): number {
 	const row = db.query("PRAGMA user_version").get() as {
 		user_version: number;
@@ -417,21 +477,7 @@ function makeStore(db: Database): Store {
 		},
 
 		counts() {
-			const count = (sql: string, ...params: string[]): number => {
-				const row = db.prepare(sql).get(...params) as { n: number };
-				return row.n;
-			};
-			return {
-				pending: count(
-					"SELECT COUNT(*) AS n FROM notes WHERE status = ?",
-					"pending",
-				),
-				localOnly: count(
-					"SELECT COUNT(*) AS n FROM notes WHERE status = ?",
-					"local-only",
-				),
-				drafts: count("SELECT COUNT(*) AS n FROM drafts"),
-			};
+			return countRows(db);
 		},
 	};
 }

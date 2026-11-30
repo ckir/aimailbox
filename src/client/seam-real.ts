@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { LIMITS } from "../core/limits.ts";
-import type { Seam } from "./seam.ts";
+import { type EntryKind, NotARegularFile, type Seam } from "./seam.ts";
 
 const fsp = fs.promises;
 
@@ -193,6 +193,27 @@ export const realFs: Seam["fs"] = {
 		}
 	},
 
+	async kind(file): Promise<EntryKind> {
+		let info: fs.Stats;
+		try {
+			info = await fsp.lstat(file);
+		} catch (error) {
+			if (isMissing(error)) return "missing";
+			throw error;
+		}
+		if (info.isFile()) return "file";
+		if (info.isDirectory()) return "directory";
+		if (info.isSymbolicLink()) return "symlink";
+		return "other";
+	},
+
+	async remove(file) {
+		// lstat, so a link is seen as a link; a missing path throws from here
+		const info = await fsp.lstat(file);
+		if (!info.isFile()) throw new NotARegularFile();
+		await fsp.unlink(file);
+	},
+
 	async exists(file) {
 		try {
 			await fsp.stat(file);
@@ -297,5 +318,10 @@ export function realSeam(): Seam {
 				),
 		},
 		git: realGit(),
+		runtime: () => ({
+			bunPath: process.execPath,
+			entryPath: path.join(import.meta.dir, "main.ts"),
+			bunVersion: Bun.version,
+		}),
 	};
 }

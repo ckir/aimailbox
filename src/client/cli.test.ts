@@ -7,8 +7,10 @@ import { LIMITS } from "../core/limits.ts";
 import { randomAlnum } from "../core/secret-fixtures.ts";
 import { runCli } from "./cli.ts";
 import type { Seam } from "./seam.ts";
+import { NO_TERMINAL_SETUP } from "./setup.ts";
 import { type NewNote, openStore } from "./store.ts";
 import { type TestSeam, testSeam } from "./testing.ts";
+import { NO_TERMINAL_UNINSTALL } from "./uninstall.ts";
 
 let root = "";
 let work = "";
@@ -65,6 +67,8 @@ const USAGE = [
 	"  aimailbox policy show",
 	"  aimailbox policy allow <directory>",
 	"  aimailbox status",
+	"  aimailbox setup [--harness claude|agy|all] [--dry-run]",
+	"  aimailbox uninstall [--harness claude|agy|all|none] [--policy] [--store] [--dry-run]",
 ].join("\n");
 
 const NO_HOME =
@@ -171,6 +175,75 @@ describe("a bad command line is a usage error: exit 2, `usage:` and the command 
 			"--redact followed by a value (it takes none)",
 			["draft", "npm/a", "problem", "--redact", "true"],
 		],
+		["setup with a positional", ["setup", "extra"]],
+		["setup with an unknown flag", ["setup", "--bogus"]],
+		["setup with a flag of uninstall (--policy)", ["setup", "--policy"]],
+		["setup with a flag of uninstall (--store)", ["setup", "--store"]],
+		["setup with a single-dash flag", ["setup", "-n"]],
+		["setup with --dry-run=true", ["setup", "--dry-run=true"]],
+		["setup with --harness=all", ["setup", "--harness=all"]],
+		["setup --harness with no value", ["setup", "--harness"]],
+		["setup --harness followed by a flag", ["setup", "--harness", "--dry-run"]],
+		["setup --harness of another case", ["setup", "--harness", "Claude"]],
+		["setup --harness with an empty value", ["setup", "--harness", ""]],
+		[
+			"setup --harness none (only uninstall has it)",
+			["setup", "--harness", "none"],
+		],
+		["setup --harness with an unknown value", ["setup", "--harness", "cursor"]],
+		[
+			"setup --harness given twice",
+			["setup", "--harness", "claude", "--harness", "agy"],
+		],
+		["setup --dry-run given twice", ["setup", "--dry-run", "--dry-run"]],
+		[
+			"setup --dry-run followed by a value (it takes none)",
+			["setup", "--dry-run", "yes"],
+		],
+		["uninstall with a positional", ["uninstall", "extra"]],
+		["uninstall with an unknown flag", ["uninstall", "--bogus"]],
+		["uninstall with a single-dash flag", ["uninstall", "-n"]],
+		["uninstall with --policy=true", ["uninstall", "--policy=true"]],
+		["uninstall with --harness=all", ["uninstall", "--harness=all"]],
+		["uninstall --harness with no value", ["uninstall", "--harness"]],
+		[
+			"uninstall --harness followed by a flag",
+			["uninstall", "--harness", "--policy"],
+		],
+		[
+			"uninstall --harness with an unknown value",
+			["uninstall", "--harness", "cursor"],
+		],
+		[
+			"uninstall --harness of another case",
+			["uninstall", "--harness", "None", "--policy"],
+		],
+		[
+			"uninstall --harness with an empty value",
+			["uninstall", "--harness", "", "--policy"],
+		],
+		[
+			"uninstall --harness given twice",
+			["uninstall", "--harness", "claude", "--harness", "agy"],
+		],
+		["uninstall --policy given twice", ["uninstall", "--policy", "--policy"]],
+		["uninstall --store given twice", ["uninstall", "--store", "--store"]],
+		[
+			"uninstall --dry-run given twice",
+			["uninstall", "--dry-run", "--dry-run"],
+		],
+		[
+			"uninstall --policy followed by a value (it takes none)",
+			["uninstall", "--policy", "yes"],
+		],
+		[
+			"uninstall --harness none with neither --policy nor --store",
+			["uninstall", "--harness", "none"],
+		],
+		[
+			"uninstall --harness none --dry-run with neither --policy nor --store",
+			["uninstall", "--harness", "none", "--dry-run"],
+		],
 	];
 	for (const [name, argv] of bad) {
 		test(`${name}`, async () => {
@@ -188,6 +261,13 @@ describe("a bad command line is a usage error: exit 2, `usage:` and the command 
 			["policy", token],
 			["status", token],
 			["lookup", "npm/a", "--installed", `--${token}`],
+			["setup", "--harness", token],
+			["setup", `--${token}`],
+			["setup", token],
+			["uninstall", "--harness", token],
+			["uninstall", "--harness", token, "--policy"],
+			["uninstall", `--${token}`],
+			["uninstall", token],
 		]) {
 			const result = await run(argv);
 			expect<unknown>(result.exit).toBe(2);
@@ -347,6 +427,152 @@ describe("the arguments of each command parse as the table says", () => {
 			exit: 0,
 		});
 		expect<unknown>(fs.existsSync(path.join(config, "policy.json"))).toBe(true);
+	});
+});
+
+describe("setup and uninstall parse as the table says, and reach their commands", () => {
+	test("setup: every valid command line parses (outside a terminal without --dry-run, setup refuses, which proves the line reached it)", async () => {
+		const valid: string[][] = [
+			["setup"],
+			["setup", "--harness", "claude"],
+			["setup", "--harness", "agy"],
+			["setup", "--harness", "all"],
+		];
+		for (const argv of valid) {
+			expect<unknown>(await run(argv)).toEqual({
+				text: NO_TERMINAL_SETUP,
+				exit: 1,
+			});
+			const dry = await run([...argv, "--dry-run"]);
+			expect<unknown>(dry.exit).toBe(0);
+			expect<unknown>(dry.text.includes("usage:")).toBe(false);
+		}
+		// the flags in the other order
+		expect<unknown>(
+			(await run(["setup", "--dry-run", "--harness", "agy"])).exit,
+		).toBe(0);
+		expect<unknown>((await run(["setup", "--dry-run"])).exit).toBe(0);
+	});
+
+	test("setup --dry-run reaches the command: the first output line, and nothing is created", async () => {
+		const result = await run(["setup", "--dry-run", "--harness", "claude"]);
+		expect<unknown>(result.exit).toBe(0);
+		expect<unknown>(result.text.split("\n")[0]).toBe(
+			`state directory ${data}: would create`,
+		);
+		expect<unknown>(fs.existsSync(data)).toBe(false);
+		expect<unknown>(fs.existsSync(path.join(home, ".claude"))).toBe(false);
+	});
+
+	test("setup --harness picks the harnesses, in either flag order", async () => {
+		const claude = await run(["setup", "--dry-run", "--harness", "claude"]);
+		const agy = await run(["setup", "--harness", "agy", "--dry-run"]);
+		const all = await run(["setup", "--dry-run", "--harness", "all"]);
+		const none = await run(["setup", "--dry-run"]);
+		expect<unknown>(claude.text.includes(".claude")).toBe(true);
+		expect<unknown>(claude.text.includes(".gemini")).toBe(false);
+		expect<unknown>(agy.text.includes(".gemini")).toBe(true);
+		expect<unknown>(agy.text.includes(".claude")).toBe(false);
+		expect<unknown>(all.text.includes(".claude")).toBe(true);
+		expect<unknown>(all.text.includes(".gemini")).toBe(true);
+		// with none named and none found, the no-harness line comes first
+		expect<unknown>(none.text.startsWith("no harness found:")).toBe(true);
+	});
+
+	test("uninstall: every valid command line parses (outside a terminal without --dry-run, uninstall refuses, which proves the line reached it)", async () => {
+		const valid: string[][] = [
+			["uninstall"],
+			["uninstall", "--harness", "claude"],
+			["uninstall", "--harness", "agy"],
+			["uninstall", "--harness", "all"],
+			["uninstall", "--harness", "none", "--policy"],
+			["uninstall", "--harness", "none", "--store"],
+			["uninstall", "--harness", "none", "--policy", "--store"],
+			["uninstall", "--policy"],
+			["uninstall", "--store"],
+			["uninstall", "--store", "--policy", "--harness", "all"],
+			["uninstall", "--policy", "--store", "--harness", "claude"],
+		];
+		for (const argv of valid) {
+			expect<unknown>(await run(argv)).toEqual({
+				text: NO_TERMINAL_UNINSTALL,
+				exit: 1,
+			});
+			const dry = await run([...argv, "--dry-run"]);
+			expect<unknown>(dry.exit).toBe(0);
+			expect<unknown>(dry.text.includes("usage:")).toBe(false);
+		}
+		// --dry-run first
+		expect<unknown>(
+			(await run(["uninstall", "--dry-run", "--harness", "none", "--policy"]))
+				.exit,
+		).toBe(0);
+	});
+
+	test("uninstall --dry-run --harness none --policy reaches the command: the first output line", async () => {
+		const result = await run([
+			"uninstall",
+			"--dry-run",
+			"--harness",
+			"none",
+			"--policy",
+		]);
+		expect<unknown>(result.exit).toBe(0);
+		expect<unknown>(result.text.split("\n")[0]).toBe(
+			`launcher ${home}/.local/bin/aimailbox: absent`,
+		);
+	});
+
+	test("uninstall --policy and --store switch their lines on", async () => {
+		const lines = async (argv: string[]): Promise<string[]> =>
+			(
+				await run(["uninstall", "--dry-run", "--harness", "none", ...argv])
+			).text.split("\n");
+		const policyLine = (all: string[]): string | undefined =>
+			all.find((line) => line.startsWith("policy "));
+		const storeLine = (all: string[]): string | undefined =>
+			all.find((line) => line.startsWith("store "));
+		const both = await lines(["--policy", "--store"]);
+		expect<unknown>(policyLine(both)?.endsWith(": absent")).toBe(true);
+		expect<unknown>(storeLine(both)?.endsWith(": absent")).toBe(true);
+		const onlyPolicy = await lines(["--policy"]);
+		expect<unknown>(policyLine(onlyPolicy)?.endsWith(": absent")).toBe(true);
+		expect<unknown>(storeLine(onlyPolicy)?.endsWith(": kept")).toBe(true);
+		const onlyStore = await lines(["--store"]);
+		expect<unknown>(policyLine(onlyStore)?.endsWith(": kept")).toBe(true);
+		expect<unknown>(storeLine(onlyStore)?.endsWith(": absent")).toBe(true);
+	});
+
+	test("a bad --harness value is a usage error, and uninstall --harness none alone is too", async () => {
+		for (const argv of [
+			["setup", "--harness", "none"],
+			["uninstall", "--harness", "none"],
+			["uninstall", "--harness", "bogus", "--policy"],
+		]) {
+			expect<unknown>(await run(argv)).toEqual({ text: USAGE, exit: 2 });
+		}
+		// the same word is valid where the grammar allows it
+		expect<unknown>(
+			(await run(["uninstall", "--harness", "none", "--store", "--dry-run"]))
+				.exit,
+		).toBe(0);
+	});
+
+	test("a throwing seam: exit 3 and the fixed line, nothing of the error", async () => {
+		const secret = `s-${randomAlnum(20)}`;
+		const inner = makeSeam();
+		const seam: Seam = {
+			...inner,
+			isInteractive: () => {
+				throw new Error(`cannot tell ${secret}`);
+			},
+		};
+		for (const argv of [["setup"], ["uninstall", "--policy"]]) {
+			expect<unknown>(await runCli(seam, argv)).toEqual({
+				text: FAILED,
+				exit: 3,
+			});
+		}
 	});
 });
 
@@ -520,19 +746,64 @@ describe("the store is opened once per run, and only for the commands that need 
 		});
 	}
 
-	test("policy show, policy allow and a usage error do not open it", async () => {
+	test("policy show, policy allow, setup, uninstall and a usage error do not open it", async () => {
 		for (const [argv, interactive] of [
 			[["policy", "show"], false],
 			[["policy", "allow", work], true],
 			[["policy", "allow", work], false],
 			[["policy"], false],
 			[["lookup"], false],
+			[["setup", "--dry-run"], false],
+			[["setup"], false],
+			[["uninstall", "--harness", "none", "--store", "--dry-run"], false],
+			[["uninstall", "--harness", "none", "--store"], false],
+			[["uninstall", "--harness", "none"], true],
 		] as [string[], boolean][]) {
 			const { seam, opens } = counting({ interactive });
 			await runCli(seam, argv);
 			expect<unknown>(opens()).toBe(0);
 		}
 		expect<unknown>(fs.existsSync(data)).toBe(false);
+	});
+});
+
+describe("setup and uninstall manage the store themselves: neither goes through withStore", () => {
+	test("at a terminal, setup creates its own directories and neither command looks for the store file", async () => {
+		for (const argv of [
+			["setup", "--harness", "all"],
+			["uninstall", "--harness", "all", "--store"],
+			["uninstall", "--policy", "--store"],
+			["setup", "--dry-run"],
+			["uninstall", "--store", "--dry-run"],
+		]) {
+			const inner = makeSeam({ interactive: true });
+			let looked = 0;
+			const seam: Seam = {
+				...inner,
+				fs: {
+					...inner.fs,
+					exists: async (file) => {
+						if (file === storeFile()) looked += 1;
+						return inner.fs.exists(file);
+					},
+				},
+			};
+			const result = await runCli(seam, argv);
+			expect<unknown>(result.exit).toBe(0);
+			expect<unknown>(looked).toBe(0);
+		}
+	});
+
+	test("a damaged store does not stop setup or uninstall --policy (exit 0, not 3)", async () => {
+		fs.mkdirSync(data, { recursive: true });
+		fs.writeFileSync(storeFile(), "this is not a database file. ".repeat(200));
+		expect<unknown>(
+			(await run(["setup", "--dry-run", "--harness", "claude"])).exit,
+		).toBe(0);
+		expect<unknown>(
+			(await run(["uninstall", "--policy", "--dry-run", "--harness", "none"]))
+				.exit,
+		).toBe(0);
 	});
 });
 

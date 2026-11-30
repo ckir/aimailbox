@@ -264,3 +264,25 @@ launcher's three flags (see 4.2: Bun ignores an unknown flag silently, MEASURED 
 lowest honouring version is found in task 0 and fixed as a constant). If a
 fact fails, the builder stops and brings the owner the failed fact and the options (for example a block in the owner's own rule files, which the
 owner rejected for now, or an absolute command line in the rule); it does not choose a fallback itself.
+
+## Errata (added 2026-11-29 after the final review of the branch)
+
+The body above is kept as approved; these points correct it. Where they differ, the errata, the facts file
+`docs/superpowers/specs/2026-11-29-plan2c-task0-facts.md` and `docs/dogfood-protocol.md` are right.
+
+1. The installed `agy` is 1.5.19, not 1.5.18 (sections 7 and 10): the Antigravity CLI updated itself between this design and task 0 (facts
+   file, header and F14).
+2. The false-alarm line "revise the rule above 10 percent false alarms" (section 7) is superseded by the owner's staged rule per harness,
+   stated later in section 7 and in `docs/dogfood-protocol.md` (sections 8 and 10).
+3. The `agy` credentials are not in a file: they live in the Secret Service keyring, so the `agy` suite does not bind a credential file; it
+   runs with a private session bus and a private keyring inside the sandbox, logged in once by the owner (facts F9 and its addendum).
+4. The sandbox does not simply keep the network on: every sandbox, of both harnesses, runs in a private network namespace through `pasta`
+   with its port forwarding switched off (facts F17 and its addendum).
+5. The checkout is not bound whole: only its `src` directory and `tsconfig.json` are bound, read-only (facts F16).
+6. "Every scratch directory lives under one root whose name `run.ts` prints and records in the results file" (section 7) is only half
+   built: the root is printed, not recorded. The natural-use scorer excludes synthetic sessions by directory prefix (`--exclude-root`) and by
+   the session ids listed in the results file.
+7. A seam throw in setup or uninstall stops at that item: the outcome lines so far are printed, then one fixed line
+   `stopped at <label>: ...`, exit 3 (the generic 'the client failed unexpectedly; nothing was changed' line applies only to a throw before
+   any item ran).
+8. The sandbox runs as the owner's uid: `--uid/--gid` are passed to bwrap (facts F9 addendum).

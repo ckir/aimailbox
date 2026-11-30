@@ -7,6 +7,7 @@ import { LIMITS } from "../core/limits.ts";
 import { prepareDraft } from "../core/note.ts";
 import type { Seam } from "./seam.ts";
 import {
+	countStore,
 	type DraftRow,
 	isPruneSkippable,
 	type NewNote,
@@ -602,5 +603,171 @@ describe("statusLabel", () => {
 		expect<unknown>(known).toBe(5);
 		expect<unknown>(statusLabel("pending", "toString")).toBe("unknown");
 		expect<unknown>(statusLabel("__proto__", "x")).toBe("unknown");
+	});
+});
+
+describe("countStore: counting without opening for writes", () => {
+	/** The bytes and the mtime of the file, to show a call changed neither. */
+	const fingerprint = (file: string): string =>
+		`${fs.statSync(file).mtimeMs} ${Bun.hash(fs.readFileSync(file))}`;
+
+	test("a fresh store counts 0, 0, 0", async () => {
+		await open();
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: true,
+			value: { pending: 0, localOnly: 0, drafts: 0 },
+		});
+	});
+
+	test("a populated store counts what counts() counts", async () => {
+		const store = await open();
+		store.putNote(note());
+		store.putNote(note());
+		store.putNote(note({ status: "local-only", reason: "context" }));
+		store.putDraft(draft());
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: true,
+			value: store.counts(),
+		});
+		expect<unknown>(store.counts()).toEqual({
+			pending: 2,
+			localOnly: 1,
+			drafts: 1,
+		});
+	});
+
+	test("an old draft is counted and kept: nothing is pruned", async () => {
+		const store = await open();
+		store.putDraft(draft({ createdAt: TEST_NOW - LIMITS.draftKeepMs - 1 }));
+		const before = fingerprint(dbPath);
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: true,
+			value: { pending: 0, localOnly: 0, drafts: 1 },
+		});
+		expect<unknown>(fingerprint(dbPath)).toBe(before);
+		expect<unknown>(
+			raw((db) => db.query("SELECT COUNT(*) AS n FROM drafts").get()),
+		).toEqual({ n: 1 });
+	});
+
+	test("a database of someone else's with user_version 0 and a table is unreadable, not 0, 0, 0 (capstone BS-3)", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const db = new Database(dbPath);
+		db.run("CREATE TABLE other (x INTEGER)");
+		db.run("INSERT INTO other VALUES (1)");
+		db.close();
+		const before = fingerprint(dbPath);
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+		expect<unknown>(fingerprint(dbPath)).toBe(before);
+	});
+
+	test("a database with user_version 0 and nothing in it counts 0, 0, 0", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const db = new Database(dbPath);
+		db.run("PRAGMA user_version = 0");
+		db.run("CREATE TABLE gone (x INTEGER)");
+		db.run("DROP TABLE gone");
+		db.close();
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: true,
+			value: { pending: 0, localOnly: 0, drafts: 0 },
+		});
+	});
+
+	test("a 0-byte file counts 0, 0, 0 and stays 0 bytes", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		fs.writeFileSync(dbPath, "");
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: true,
+			value: { pending: 0, localOnly: 0, drafts: 0 },
+		});
+		expect<unknown>(fs.statSync(dbPath).size).toBe(0);
+	});
+
+	test("a file that is not a database is unreadable and unchanged", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		fs.writeFileSync(dbPath, "this is not a database, only text\n".repeat(20));
+		const before = fingerprint(dbPath);
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+		expect<unknown>(fingerprint(dbPath)).toBe(before);
+	});
+
+	test("a newer user_version is newer-format and unchanged", async () => {
+		await open();
+		raw((db) => db.run("PRAGMA user_version = 2"));
+		const before = fingerprint(dbPath);
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "newer-format",
+		});
+		expect<unknown>(fingerprint(dbPath)).toBe(before);
+	});
+
+	test("a database of someone else's, version 1 without our tables, is unreadable", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const db = new Database(dbPath);
+		db.run("CREATE TABLE other (x INTEGER)");
+		db.run("PRAGMA user_version = 1");
+		db.close();
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+	});
+
+	test("an existing directory without the file is unreadable and nothing is created in it", () => {
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+		expect<unknown>(fs.readdirSync(path.dirname(dbPath))).toEqual([]);
+	});
+
+	test("a store with a hot rollback journal is unreadable, and the store and the journal stay as they are", () => {
+		// A writer's transaction copied half-way (its pages spilled to the file), next to a
+		// valid store: the copy has a hot journal that only a writable open would roll back.
+		const live = path.join(dir, "live", "store.db");
+		fs.mkdirSync(path.dirname(live), { recursive: true });
+		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		const writer = new Database(live);
+		writer.run("PRAGMA user_version = 1");
+		writer.run("CREATE TABLE filler (x TEXT)");
+		for (let i = 0; i < 200; i += 1) {
+			writer.run("INSERT INTO filler VALUES (?)", ["a".repeat(500)]);
+		}
+		writer.run("PRAGMA cache_size = 1");
+		writer.run("BEGIN");
+		writer.run("UPDATE filler SET x = 'b'");
+		fs.copyFileSync(live, dbPath);
+		fs.copyFileSync(`${live}-journal`, `${dbPath}-journal`);
+		writer.run("ROLLBACK");
+		writer.close();
+		const sized = (file: string): string =>
+			`${fs.statSync(file).size} ${fingerprint(file)}`;
+		const before = [sized(dbPath), sized(`${dbPath}-journal`)];
+		expect<unknown>(fs.statSync(`${dbPath}-journal`).size > 0).toBe(true);
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+		expect<unknown>([sized(dbPath), sized(`${dbPath}-journal`)]).toEqual(
+			before,
+		);
+	});
+
+	test("a missing file is unreadable and none is created", () => {
+		expect<unknown>(countStore(dbPath)).toEqual({
+			ok: false,
+			error: "unreadable",
+		});
+		expect<unknown>(fs.existsSync(dbPath)).toBe(false);
+		expect<unknown>(fs.existsSync(path.dirname(dbPath))).toBe(false);
 	});
 });
